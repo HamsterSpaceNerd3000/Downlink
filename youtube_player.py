@@ -1,7 +1,6 @@
 """Shared YouTube browser surface for a playback window."""
 
 import ctypes
-from datetime import datetime
 import html
 import http.server
 import json
@@ -10,15 +9,12 @@ import platform
 import threading
 import time
 import uuid
-from collections import deque
-from io import BytesIO
-from pathlib import Path
+import queue
+import tempfile
 
-import cv2
 import tkinter as tk
 import customtkinter as ctk
 import webview
-from PIL import Image
 
 from app_support import (
     APP_TITLE,
@@ -26,7 +22,9 @@ from app_support import (
     YOUTUBE_SESSION_FILE,
     debug_log,
 )
-from streaming import resolve_stream, youtube_video_id
+from streaming import youtube_video_id
+from playback_controls import TOOLS, FeedActions, toolbar_css
+from webp_capture import ENABLED, FrameHistory, capture_service
 
 webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
 
@@ -46,92 +44,7 @@ def youtube_signed_in() -> bool:
     except (OSError, ValueError, TypeError):
         return False
 
-class RollingGifBuffer:
-    """Keeps a bounded history of recent stream frames for pre-click GIF exports."""
-
-    FRAME_RATE = 3
-    MAX_SECONDS = 60
-    MAX_WIDTH = 640
-    JPEG_QUALITY = 90
-
-    def __init__(self, source_url):
-        self.source_url = source_url
-        self.frames = deque(maxlen=self.FRAME_RATE * self.MAX_SECONDS)
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
-
-    def start(self):
-        self._thread.start()
-
-    def stop(self):
-        self._stop_event.set()
-
-    def recent_frames(self, duration):
-        with self._lock:
-            frame_count = min(len(self.frames), max(1, round(duration * self.FRAME_RATE)))
-            frames = [frame_data for _, frame_data in list(self.frames)[-frame_count:]]
-        if not frames:
-            raise RuntimeError("GIF buffer is still starting. Try again in a moment.")
-        return frames
-
-    def _capture_loop(self):
-        try:
-            stream_url, _, _ = resolve_stream(self.source_url)
-            capture = cv2.VideoCapture(stream_url)
-            if not capture.isOpened():
-                raise RuntimeError("Could not open the video stream for GIF capture.")
-            frame_interval = 1 / self.FRAME_RATE
-            next_frame_at = time.monotonic()
-            while not self._stop_event.is_set():
-                ok, frame = capture.read()
-                if not ok:
-                    raise RuntimeError("The video stream stopped while filling the GIF buffer.")
-                now = time.monotonic()
-                if now < next_frame_at:
-                    continue
-                next_frame_at = now + frame_interval
-                height, width = frame.shape[:2]
-                if width > self.MAX_WIDTH:
-                    frame = cv2.resize(
-                        frame, (self.MAX_WIDTH, round(height * self.MAX_WIDTH / width))
-                    )
-                encoded, image_data = cv2.imencode(
-                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self.JPEG_QUALITY]
-                )
-                if not encoded:
-                    continue
-                with self._lock:
-                    self.frames.append((now, image_data.tobytes()))
-        except Exception as exc:
-            debug_log(f"GIF_BUFFER failed: {exc}")
-        finally:
-            if "capture" in locals():
-                capture.release()
-
-
-def export_webp(frame_buffer, duration, speed_up):
-    """Save the recent frame buffer as an animated WebP in the Downloads folder."""
-    frames = [Image.open(BytesIO(frame_data)).convert("RGB") for frame_data in frame_buffer.recent_frames(duration)]
-    downloads = Path.home() / "Downloads"
-    downloads.mkdir(exist_ok=True)
-    output_path = downloads / f"downlink-{datetime.now():%Y%m%d-%H%M%S}.webp"
-    frame_duration = 100 if speed_up else 200
-    frames[0].save(
-        output_path,
-        save_all=True,
-        append_images=frames[1:],
-        duration=frame_duration,
-        loop=0,
-        format="WEBP",
-        quality=80,
-        method=0,
-    )
-    debug_log(f"WEBP_EXPORT saved={output_path} duration={duration}s speed_up={speed_up} frames={len(frames)}")
-    return output_path.name
-
-
-def _youtube_page(feeds, slot_count, playback_title):
+def _youtube_page(feeds, slot_count, playback_title, origin=""):
     if slot_count <= 1:
         columns, rows = 1, 1
     elif slot_count <= 3:
@@ -145,52 +58,235 @@ def _youtube_page(feeds, slot_count, playback_title):
     for slot_index in range(slot_count):
         indexed_feed = feed_by_slot.get(slot_index)
         if indexed_feed is None:
-            cells.append('<div class="cell empty"><div class="placeholder-panel"></div></div>')
+            label = html.escape(f"{playback_title}: {slot_index + 1}")
+            cells.append(f'<div class="cell empty"><div class="placeholder-panel">{label}</div></div>')
             continue
         index, feed = indexed_feed
         safe_id = html.escape(feed["video_id"], quote=True)
+        safe_origin = html.escape(origin, quote=True)
+        buttons = "".join(
+            f'<button type="button" data-action="{key}" '
+            f'title="{html.escape(tooltip, quote=True)}" '
+            f'aria-label="{html.escape(tooltip, quote=True)}"'
+            + (' disabled' if key in ("play", "sound") or (key in ("quick", "webp") and not ENABLED) else "")
+            + f'>{label}</button>'
+            for key, label, tooltip in TOOLS
+        )
         cells.append(
-            '<div class="cell">'
-            f'<iframe src="https://www.youtube.com/embed/{safe_id}?autoplay=1&amp;mute=1&amp;playsinline=1&amp;rel=0" '
-            'allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>'
-            f'<aside class="feed-toolbar"><button type="button" onclick="copyCredit({index}, this)">Link</button></aside>'
+            f'<div class="cell" data-feed="{index}">'
+            f'<iframe id="player-{index}" '
+            f'src="https://www.youtube.com/embed/{safe_id}'
+            f'?autoplay=1'
+            f'&amp;mute=1'
+            f'&amp;playsinline=1'
+            f'&amp;rel=0'
+            f'&amp;controls=0'
+            f'&amp;enablejsapi=1'
+            f'&amp;origin={safe_origin}" '
+            'allow="autoplay; encrypted-media; picture-in-picture; fullscreen" '
+            'allowfullscreen></iframe>'
+            f'<aside class="feed-toolbar">{buttons}</aside>'
             '</div>'
         )
+    # Every user-originating string is HTML-escaped above; JS needs only the count.
     return f"""<!doctype html>
 <html><head><meta name="referrer" content="origin"><style>
 html, body {{ width:100%; height:100%; margin:0; background:#000; overflow:hidden; }}
 body {{ display:flex; }}
 .video-grid {{ display:grid; flex:1 1 auto; min-width:0; gap:2px; grid-template-columns:repeat({columns}, minmax(0, 1fr)); grid-template-rows:repeat({rows}, minmax(0, 1fr)); }}
-.cell {{ display:flex; flex:1 1 0; min-width:0; }}
+.cell {{ display:flex; flex:1 1 0; min-width:0; min-height:0; overflow:hidden; }}
 .cell.empty {{ box-sizing:border-box; display:block; padding:2px; background:#080808; }}
-.placeholder-panel {{ box-sizing:border-box; width:100%; height:100%; border-radius:4px; background:#121212; }}
-iframe {{ flex:1 1 auto; min-width:0; height:100%; border:0; display:block; background:#000; }}
-.feed-toolbar {{ box-sizing:border-box; width:0; flex:0 0 0; overflow:hidden; display:flex; align-items:center; justify-content:flex-start; flex-direction:column; gap:6px; padding:10px 0; opacity:0; background:#1b1e23; border-left:0 solid #3c434d; transition:width 120ms ease, flex-basis 120ms ease, padding 120ms ease, opacity 100ms ease; }}
-.cell:hover .feed-toolbar {{ width:56px; flex-basis:56px; padding:10px 5px; opacity:1; border-left-width:1px; }}
-.feed-toolbar button {{ width:100%; border:1px solid #4a525e; border-radius:4px; background:#252a31; color:#fff; cursor:pointer; font:13px sans-serif; padding:7px 4px; }}
-.feed-toolbar button:hover {{ background:#343b45; }}
+.placeholder-panel {{ box-sizing:border-box; width:100%; height:100%; border-radius:4px; background:#121212; color:#555555; display:flex; align-items:center; justify-content:center; font:700 20px "Segoe UI", sans-serif; text-align:center; overflow:hidden; white-space:nowrap; user-select:none; }}
+iframe {{ flex:1 1 auto; width:0; min-width:0; height:100%; border:0; display:block; background:#000; }}
+{toolbar_css()}
 </style></head><body><div class="video-grid">{''.join(cells)}</div><script>
-const feeds = {json.dumps(feeds)};
-function copyCredit(feedIndex, button) {{
-    const creditText = feeds[feedIndex].credit_text;
-    navigator.clipboard.writeText(creditText).catch(() => {{
-        const input = document.createElement('textarea');
-        input.value = creditText;
-        document.body.appendChild(input);
-        input.select();
-        document.execCommand('copy');
-        input.remove();
-    }});
-    button.textContent = 'Copied';
-    setTimeout(() => button.textContent = 'Link', 1200);
+const cells = [...document.querySelectorAll('.cell[data-feed]')];
+const cellsByIndex = new Map(cells.map(cell => [Number(cell.dataset.feed), cell]));
+const players = new Map();
+const defaults = {{link:'Link', quick:'Quick', webp:'WebP'}};
+const feedbackTimers = new Map();
+function button(index, action) {{
+    return cellsByIndex.get(index)?.querySelector('[data-action="' + action + '"]');
 }}
+function updateButtons(index) {{
+    const entry = players.get(index);
+    if (!entry?.ready) return;
+    try {{
+        button(index, 'play').textContent = entry.player.getPlayerState() === 1 ? 'Pause' : 'Play';
+        button(index, 'sound').textContent = entry.player.isMuted() ? 'Sound' : 'Mute';
+    }} catch (_) {{}}
+}}
+window.onYouTubeIframeAPIReady = function() {{
+    for (const cell of cells) {{
+        const i = Number(cell.dataset.feed);
+        try {{
+            const entry = {{ready: false, player: null}};
+            players.set(i, entry);
+            entry.player = new YT.Player('player-' + i, {{events: {{
+                onReady: () => {{
+                    entry.ready = true;
+                    button(i, 'play').disabled = false;
+                    button(i, 'sound').disabled = false;
+                    updateButtons(i);
+                }},
+                onStateChange: () => updateButtons(i)
+            }}}});
+        }} catch (_) {{}}
+    }}
+}};
+const apiScript = document.createElement('script');
+apiScript.src = 'https://www.youtube.com/iframe_api';
+document.head.appendChild(apiScript);
+for (const cell of cells) {{
+    const index = Number(cell.dataset.feed);
+    cell.querySelectorAll('button').forEach(btn => btn.addEventListener('click', async () => {{
+        const action = btn.dataset.action;
+        const entry = players.get(index);
+        if (action === 'play' || action === 'sound') {{
+            if (!entry?.ready) return;
+            try {{
+                const player = entry.player;
+                if (action === 'play') {{
+                    if (player.getPlayerState() === 1) player.pauseVideo();
+                    else player.playVideo();
+                }} else {{
+                    if (player.isMuted()) player.unMute(); else player.mute();
+                }}
+                setTimeout(() => updateButtons(index), 120);
+            }} catch (_) {{}}
+        }} else {{
+            try {{
+                await window.pywebview.api.command(index, action);
+            }} catch (_) {{
+                setFeedback(index, action, 'Error', 2000);
+            }}
+        }}
+        btn.blur();
+    }}));
+}}
+function setFeedback(index, action, label, delay) {{
+    const el = button(index, action);
+    if (!el) return;
+    const id = index + ':' + action;
+    clearTimeout(feedbackTimers.get(id));
+    el.textContent = label;
+    if (delay) feedbackTimers.set(id, setTimeout(() => {{
+        el.textContent = defaults[action] || el.textContent;
+        feedbackTimers.delete(id);
+    }}, delay));
+}}
+const quietUntil = new Map(
+    cells.map(cell => [
+        Number(cell.dataset.feed),
+        performance.now() + 2200
+    ])
+);
+
+function captureLayout() {{
+    if (
+        document.fullscreenElement ||
+        document.webkitFullscreenElement ||
+        document.visibilityState === 'hidden' ||
+        !innerWidth ||
+        !innerHeight
+    ) return [];
+
+    const result = [];
+    const now = performance.now();
+
+    for (const cell of cells) {{
+        const i = Number(cell.dataset.feed);
+        const entry = players.get(i);
+
+        let playing = false;
+
+        try {{
+            playing = (
+                entry?.ready &&
+                entry.player.getPlayerState() === 1
+            );
+        }} catch (_) {{}}
+
+        if (
+            !playing ||
+            cell.matches(':hover') ||
+            cell.querySelector(
+                '.feed-toolbar button:focus-visible'
+            )
+        ) {{
+            quietUntil.set(i, now + 2200);
+            continue;
+        }}
+
+        if (now < (quietUntil.get(i) || 0)) {{
+            continue;
+        }}
+
+        const r = cell
+            .querySelector('iframe')
+            .getBoundingClientRect();
+
+        if (r.width < 32 || r.height < 32) {{
+            continue;
+        }}
+
+        result.push([
+            i,
+            Math.max(0, r.left / innerWidth),
+            Math.max(0, r.top / innerHeight),
+            Math.min(1, r.right / innerWidth),
+            Math.min(1, r.bottom / innerHeight)
+        ]);
+    }}
+
+    return result;
+}}
+let bridgeStarted = false;
+async function pollBridge() {{
+    try {{
+        const feedback = await window.pywebview.api.poll(captureLayout());
+        for (const item of feedback || []) setFeedback(...item);
+        for (const cell of cells) updateButtons(Number(cell.dataset.feed));
+    }} catch (_) {{}}
+    setTimeout(pollBridge, 180);
+}}
+function startBridge() {{ if (!bridgeStarted) {{bridgeStarted = true; pollBridge();}} }}
+window.addEventListener('pywebviewready', startBridge);
+if (window.pywebview?.api) startBridge();
 </script></body></html>""".encode("utf-8")
 
 
-def run_youtube_webview(feeds, slot_count, title):
-    """Run one WebView containing all YouTube iframes for a playback."""
-    page = _youtube_page(feeds, slot_count, title)
+class _BrowserBridge:
+    """The child process reports geometry and requests; the Tk parent owns capture."""
+    def __init__(self, requests, feedback, feed_count):
+        self._requests = requests
+        self._feedback = feedback
+        self._count = feed_count
 
+    def command(self, index, action):
+        if type(index) is int and 0 <= index < self._count and action in ("link", "quick", "webp"):
+            self._requests.put_nowait(("command", index, action))
+            return True
+        return False
+
+    def poll(self, layout):
+        if isinstance(layout, list):
+            try:
+                self._requests.put_nowait(("layout", layout[:self._count]))
+            except queue.Full:
+                pass
+        feedback = []
+        while len(feedback) < 50:
+            try:
+                feedback.append(self._feedback.get_nowait())
+            except queue.Empty:
+                break
+        return feedback
+
+
+def run_youtube_webview(feeds, slot_count, title, playback_title=None,
+                        requests=None, feedback=None, profile=None):
+    """Run one isolated WebView containing all YouTube iframes for an output."""
     class WrapperHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
@@ -203,16 +299,16 @@ def run_youtube_webview(feeds, slot_count, title):
             return
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), WrapperHandler)
+    origin = f"http://127.0.0.1:{server.server_address[1]}"
+    page = _youtube_page(feeds, slot_count, playback_title or title, origin)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    webview.create_window(
-        title,
-        f"http://127.0.0.1:{server.server_address[1]}/",
-        width=960,
-        height=600,
-        hidden=True,
-    )
-    webview.start(gui="edgechromium", private_mode=False, storage_path=YOUTUBE_PROFILE_DIR)
-    server.shutdown()
+    try:
+        bridge = _BrowserBridge(requests, feedback, len(feeds)) if requests is not None else None
+        webview.create_window(title, origin + "/", width=960, height=600, hidden=True, js_api=bridge)
+        webview.start(gui="edgechromium", private_mode=False, storage_path=profile or YOUTUBE_PROFILE_DIR)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def run_youtube_account(action):
@@ -360,7 +456,8 @@ class YouTubeBrowser(ctk.CTkFrame):
                 "slot_index": slot_index,
                 "video_id": youtube_video_id(feed["url"]),
                 "source_url": feed["url"],
-                "credit_text": f"[ Credit: [{feed.get('name', 'Source')}](<{feed.get('credit_url', feed['url'])}>) ]",
+                "name": feed.get("name", "Source"),
+                "credit_url": feed.get("credit_url"),
             }
             for slot_index, feed in feed_slots
             if youtube_video_id(feed.get("url", ""))
@@ -368,6 +465,23 @@ class YouTubeBrowser(ctk.CTkFrame):
         if not self.feeds:
             raise ValueError("No supported YouTube URLs were provided.")
 
+        self._closed = False
+        self._hwnd = None
+        self._attach_id = None
+        self._poll_id = None
+        self._layout = {}
+        self._layout_at = 0.0
+        self._requests = multiprocessing.Queue(maxsize=100)
+        self._feedback = multiprocessing.Queue(maxsize=100)
+        self._histories = [FrameHistory() for _ in self.feeds]
+        self._actions = [
+            FeedActions(self, feed["name"], feed["source_url"], self._histories[i],
+                        lambda key, label, delay, i=i: self._send_feedback(i, key, label, delay),
+                        feed["credit_url"])
+            for i, feed in enumerate(self.feeds)
+        ]
+        self._profile = tempfile.TemporaryDirectory(prefix="downlink-youtube-", ignore_cleanup_errors=True)
+        debug_log(f"YOUTUBE_PROFILE_CREATED path={self._profile.name}")
         self.process = None
         self.browser_title = f"{APP_TITLE} YouTube {uuid.uuid4().hex}"
         self.video_frame = tk.Frame(self, bg="black")
@@ -375,41 +489,139 @@ class YouTubeBrowser(ctk.CTkFrame):
         debug_log(f"[{title}] YOUTUBE_BROWSER_START count={len(self.feeds)}")
         self.process = multiprocessing.Process(
             target=run_youtube_webview,
-            args=(self.feeds, slot_count, self.browser_title),
+            args=(self.feeds, slot_count, self.browser_title, title,
+                  self._requests, self._feedback, self._profile.name),
             daemon=True,
         )
         self.process.start()
         if platform.system() == "Windows":
-            self.after(100, self._attach)
+            self._attach_id = self.after(100, self._attach)
+        self._poll_id = self.after(120, self._poll_browser)
+
+    def _send_feedback(self, index, key, label, delay):
+        if not self._closed:
+            try:
+                self._feedback.put_nowait((index, key, label, delay))
+            except queue.Full:
+                pass
+
+    def _poll_browser(self):
+        self._poll_id = None
+        if self._closed:
+            return
+        try:
+            # Drain requests in order so a click and its associated snapshot agree.
+            for _ in range(100):
+                try:
+                    message = self._requests.get_nowait()
+                except queue.Empty:
+                    break
+                if message[0] == "layout":
+                    layout = {}
+                    for entry in message[1]:
+                        if not isinstance(entry, (list, tuple)) or len(entry) != 5:
+                            continue
+                        index, *coords = entry
+                        if type(index) is not int or not 0 <= index < len(self.feeds):
+                            continue
+                        try:
+                            l, t, r, b = map(float, coords)
+                            if 0 <= l < r <= 1 and 0 <= t < b <= 1:
+                                layout[index] = (l, t, r, b)
+                        except (ValueError, TypeError):
+                            continue
+                    self._layout = layout
+                    self._layout_at = time.monotonic()
+                elif message[0] == "command":
+                    _, index, action = message
+                    if 0 <= index < len(self._actions):
+                        handler = {"link": "link", "quick": "quick", "webp": "webp"}.get(action)
+                        if handler:
+                            getattr(self._actions[index], handler)()
+            visible = (self._hwnd and self.process.is_alive() and self.video_frame.winfo_ismapped()
+                       and time.monotonic() - self._layout_at < 0.8)
+            for index, history in enumerate(self._histories):
+                if visible and index in self._layout:
+                    capture_service.submit(
+                        history,
+                        self._hwnd,
+                        self._layout[index],
+                        avoid_cursor=True
+                    )
+                else:
+                    capture_service.suspend(history)
+        except (OSError, EOFError, tk.TclError):
+            pass
+        finally:
+            if not self._closed and self.winfo_exists():
+                self._poll_id = self.after(120, self._poll_browser)
 
     def _attach(self, attempts=0):
-        if not self.winfo_exists() or not self.process.is_alive():
+        self._attach_id = None
+        if self._closed or not self.winfo_exists() or not self.process.is_alive():
             return
-        hwnd = ctypes.windll.user32.FindWindowW(None, self.browser_title)
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.FindWindowW.restype = wintypes.HWND
+        u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.GetWindowLongW.restype = ctypes.c_long
+        u.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        u.SetWindowLongW.restype = ctypes.c_long
+        u.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+        u.SetParent.restype = wintypes.HWND
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindow.restype = wintypes.BOOL
+        hwnd = u.FindWindowW(None, self.browser_title)
         if hwnd:
-            user32 = ctypes.windll.user32
-            style = user32.GetWindowLongW(hwnd, -16)
+            style = u.GetWindowLongW(hwnd, -16)
             chrome = 0x80000000 | 0x00C00000 | 0x00080000 | 0x00040000 | 0x00020000 | 0x00010000 | 0x00000080
-            user32.SetWindowLongW(hwnd, -16, (style | 0x40000000) & ~chrome)
-            user32.SetParent(hwnd, self.video_frame.winfo_id())
-            user32.ShowWindow(hwnd, 5)
+            u.SetWindowLongW(hwnd, -16, (style | 0x40000000) & ~chrome)
+            u.SetParent(hwnd, self.video_frame.winfo_id())
+            u.ShowWindow(hwnd, 5)
+            self._hwnd = hwnd
             self._resize(hwnd)
             self.video_frame.bind("<Configure>", lambda _event: self._resize(hwnd), add="+")
             debug_log(f"YOUTUBE_BROWSER_ATTACHED hwnd={hwnd}")
             return
         if attempts < 40:
-            self.after(250, lambda: self._attach(attempts + 1))
+            self._attach_id = self.after(250, lambda: self._attach(attempts + 1))
 
     def _resize(self, hwnd):
-        if self.winfo_exists():
-            ctypes.windll.user32.SetWindowPos(
-                hwnd, 0, 0, 0, max(1, self.video_frame.winfo_width()),
-                max(1, self.video_frame.winfo_height()), 0x0010 | 0x0040 | 0x0020
-            )
+        if not self._closed and self.winfo_exists():
+            from ctypes import wintypes
+            fn = ctypes.windll.user32.SetWindowPos
+            fn.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                           ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            fn.restype = wintypes.BOOL
+            fn(hwnd, None, 0, 0, max(1, self.video_frame.winfo_width()),
+               max(1, self.video_frame.winfo_height()), 0x0010 | 0x0040 | 0x0020)
+            # Do not reuse a stale browser layout after resizing.
+            self._layout_at = 0.0
 
     def stop(self):
+        self.destroy()
+
+    def destroy(self):
+        if self._closed:
+            return
+        self._closed = True
         debug_log("YOUTUBE_BROWSER_STOP")
+        for name in ("_attach_id", "_poll_id"):
+            callback = getattr(self, name, None)
+            if callback is not None:
+                try:
+                    self.after_cancel(callback)
+                except tk.TclError:
+                    pass
+        for actions, history in zip(self._actions, self._histories):
+            actions.close()
+            capture_service.remove(history)
         if self.process and self.process.is_alive():
             self.process.terminate()
             self.process.join(timeout=1)
-        self.destroy()
+        for channel in (self._requests, self._feedback):
+            channel.cancel_join_thread()
+            channel.close()
+        self._profile.cleanup()
+        super().destroy()

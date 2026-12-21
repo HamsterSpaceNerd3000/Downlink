@@ -1,4 +1,5 @@
 ﻿"""Downlink: a hub for saved feeds and multi-stream VLC windows."""
+import ctypes
 import json
 import math
 import multiprocessing
@@ -13,7 +14,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
-import vlc
+
+from vlc_player import StreamPane, release_vlc_instance
 
 from app_support import (
     APP_TITLE,
@@ -23,389 +25,71 @@ from app_support import (
 )
 from streaming import is_youtube_url, redact_url, resolve_stream, youtube_video_id
 from youtube_player import YouTubeBrowser, run_youtube_account, youtube_signed_in
-from youtube_player import RollingGifBuffer, export_webp
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
+_original_focus_set = tk.Misc.focus_set
 
-class StreamPane(ctk.CTkFrame):
-    """One independently playable stream inside a window."""
 
-    def __init__(self, master, stream_url: str, title: str, headers=None, original_url: str = "", instance=None, box_number=None):
-        super().__init__(master, fg_color="#080808", corner_radius=6)
-        debug_log(f"[{title}] STREAM_START original={redact_url(original_url or stream_url)}")
-        self.box_number = box_number
-        self.stream_title = title
-        self.original_url = original_url or stream_url
-        self.headers = headers or {}
-        self._stopped = False
-        self._dragging = False
-        self._is_reconnecting = False
-        self._hide_toolbar_id = None
-
-        self.video_frame = tk.Frame(self, bg="black")
-        self.video_frame.pack(fill="both", expand=True, padx=2, pady=(2, 0))
-
-        controls = ctk.CTkFrame(self, fg_color="#171717", height=38)
-        controls.pack(fill="x", padx=2, pady=2)
-
-        ctk.CTkLabel(controls, text=title, anchor="w").pack(side="left", fill="x", expand=True, padx=8)
-        self.play_pause_btn = ctk.CTkButton(controls, text="||", width=34, height=26, command=self.toggle_play)
-        self.play_pause_btn.pack(side="left", padx=(2, 4), pady=4)
-        ctk.CTkButton(controls, text="[]", width=34, height=26, command=self.stop).pack(side="left", padx=2, pady=4)
-
-        self.time_slider = ctk.CTkSlider(controls, from_=0, to=1000, command=lambda _value: None)
-        self.time_slider.pack(side="left", fill="x", expand=True, padx=4, pady=4)
-
-        self.hover_toolbar = ctk.CTkFrame(
-            self, fg_color="#252a31", corner_radius=4, border_width=1, border_color="#4a525e"
-        )
-        ctk.CTkButton(self.hover_toolbar, text="Link", width=58, height=26, command=self.copy_source_link).pack(padx=5, pady=(5, 2))
-        ctk.CTkButton(self.hover_toolbar, text="Quick", width=58, height=26, command=self.create_quick_webp).pack(padx=5, pady=2)
-        ctk.CTkButton(self.hover_toolbar, text="WebP", width=58, height=26, command=self.open_webp_options).pack(padx=5, pady=(2, 5))
-        self._bind_hover_events(self)
-
-        vlc_args = [
-            "--no-xlib",
-            "--avcodec-hw=none",
-            "--vout=direct3d11",
-            "--network-caching=500",
-            "--live-caching=500",
-        ]
-        user_agent = self.headers.get("User-Agent") or self.headers.get("user-agent")
-        if user_agent:
-            vlc_args.append(f"--http-user-agent={user_agent}")
-        self.instance = instance or vlc.Instance(vlc_args)
-        if not self.instance:
-            raise RuntimeError("Failed to initialize libVLC instance.")
-
-        self.player = self.instance.media_player_new()
-        self._set_media(stream_url, self.headers)
-        self.gif_buffer = RollingGifBuffer(self.original_url)
-        self.gif_buffer.start()
-
-        self.player.audio_set_volume(80)
-        self._last_position = None
-        self._last_progress_at = time.monotonic()
-        self._buffering_since = None
-        self._last_state = None
-        self._started_at = time.monotonic()
-        self._last_logged_position = None
-        self._register_vlc_events()
-        self.time_slider.bind("<ButtonPress-1>", lambda _event: setattr(self, "_dragging", True))
-        self.time_slider.bind("<ButtonRelease-1>", self._on_slider_release)
-
-        self.after(100, self._embed_video)
-        self._update_loop()
-
-    def _bind_hover_events(self, widget):
-        widget.bind("<Enter>", self._show_hover_toolbar, add="+")
-        widget.bind("<Leave>", self._schedule_hide_hover_toolbar, add="+")
-        for child in widget.winfo_children():
-            if child is not self.hover_toolbar:
-                self._bind_hover_events(child)
-        self.hover_toolbar.bind("<Enter>", self._show_hover_toolbar, add="+")
-        self.hover_toolbar.bind("<Leave>", self._schedule_hide_hover_toolbar, add="+")
-
-    def _show_hover_toolbar(self, _event=None):
-        if self._hide_toolbar_id is not None:
-            self.after_cancel(self._hide_toolbar_id)
-            self._hide_toolbar_id = None
-        self.hover_toolbar.place(relx=0.5, y=10, anchor="n")
-
-    def _schedule_hide_hover_toolbar(self, _event=None):
-        if self._hide_toolbar_id is None:
-            self._hide_toolbar_id = self.after(100, self._hide_hover_toolbar)
-
-    def _hide_hover_toolbar(self):
-        self._hide_toolbar_id = None
-        pointer_x, pointer_y = self.winfo_pointerxy()
-        inside_pane = (
-            self.winfo_rootx() <= pointer_x < self.winfo_rootx() + self.winfo_width()
-            and self.winfo_rooty() <= pointer_y < self.winfo_rooty() + self.winfo_height()
-        )
-        if not inside_pane:
-            self.hover_toolbar.place_forget()
-
-    def copy_source_link(self):
-        credit_text = f"[ Credit: [{self.stream_title}](<{self.original_url}>) ]"
-        window = self.winfo_toplevel()
-        window.clipboard_clear()
-        window.clipboard_append(credit_text)
-        window.update()
-
-    def create_quick_webp(self):
-        self._create_webp(30, False)
-
-    def open_webp_options(self):
-        WebpOptionsDialog(self, self._create_webp)
-
-    def _create_webp(self, duration, speed_up):
-        threading.Thread(
-            target=self._export_webp,
-            args=(duration, speed_up),
-            daemon=True,
-        ).start()
-
-    def _export_webp(self, duration, speed_up):
-        try:
-            filename = export_webp(self.gif_buffer, duration, speed_up)
-            debug_log(f"[{self.stream_title}] WEBP_SAVED file={filename}")
-        except Exception as exc:
-            debug_log(f"[{self.stream_title}] WEBP_EXPORT_FAILED error={exc!r}")
-
-    def _set_media(self, stream_url: str, headers: dict):
-        """Creates and configures a new media object with stream options."""
-        previous_url = getattr(self, "current_stream_url", None)
-        url_status = "same" if previous_url == stream_url else "new"
-        debug_log(f"[{self.stream_title}] SET_MEDIA url={redact_url(stream_url)} url_status={url_status}")
-        self.current_stream_url = stream_url
-        old_media = self.player.get_media()
-        self.player.stop()
-        if old_media:
-            old_media.release()
-
-        media = self.instance.media_new(stream_url)
-        
-        # Stream buffering and transport options
-        media.add_option(":network-caching=500")
-        media.add_option(":live-caching=500")
-        if stream_url.lower().startswith("rtsp://"):
-            media.add_option(":rtsp-tcp")
-        media.add_option(":http-forward-cookies=true")
-        media.add_option(":avcodec-skiploopfilter=4")
-
-        # User-Agent is applied globally; these headers are media-specific.
-        referer = headers.get("Referer") or headers.get("referer")
-        cookie = headers.get("Cookie") or headers.get("cookie")
-        if referer:
-            media.add_option(f":http-referrer={referer}")
-        if cookie:
-            media.add_option(f":http-cookie={cookie}")
-
-        self.player.set_media(media)
-        debug_log(f"[{self.stream_title}] MEDIA_CREATED url={redact_url(stream_url)}")
-
-    def _register_vlc_events(self):
-        event_manager = self.player.event_manager()
-        event_names = (
-            "MediaPlayerOpening",
-            "MediaPlayerPlaying",
-            "MediaPlayerBuffering",
-            "MediaPlayerEncounteredError",
-            "MediaPlayerEndReached",
-            "MediaPlayerStopped",
-        )
-        for event_name in event_names:
-            event_type = getattr(vlc.EventType, event_name, None)
-            if event_type is not None:
-                event_manager.event_attach(event_type, self._on_vlc_event)
-
-    def _on_vlc_event(self, event):
-        event_name = getattr(event.type, "name", str(event.type))
-        debug_log(f"[{self.stream_title}] VLC_EVENT={event_name}")
-
-    def _embed_video(self):
-        self.video_frame.update_idletasks()
-        handle = self.video_frame.winfo_id()
-        if platform.system() == "Windows":
-            self.player.set_hwnd(handle)
-        elif platform.system() == "Darwin":
-            self.player.set_nsobject(handle)
-        else:
-            self.player.set_xwindow(handle)
-        debug_log(f"[{self.stream_title}] PLAY requested runtime={time.monotonic() - self._started_at:.1f}s")
-        self.player.play()
-
-    def toggle_play(self):
-        if self.player.is_playing():
-            self.player.pause()
-            self.play_pause_btn.configure(text=">")
-        else:
-            self.player.play()
-            self.play_pause_btn.configure(text="||")
-
-    def _on_slider_release(self, _event):
-        length = self.player.get_length()
-        if length > 0:
-            self.player.set_time(int(self.time_slider.get() / 1000 * length))
-        self._dragging = False
-
-    def _update_loop(self):
-        if self._stopped:
-            return
-
-        if not self._is_reconnecting:
-            state = self.player.get_state()
-            now = time.monotonic()
-            position = self.player.get_time()
-            state_name = getattr(state, "name", str(state))
-            if state != self._last_state:
-                debug_log(f"[{self.stream_title}] STATE={state_name} position={position / 1000:.1f}s")
-                self._last_state = state
-            elif self._last_logged_position is None or abs(position - self._last_logged_position) >= 1000:
-                debug_log(f"[{self.stream_title}] PROGRESS state={state_name} position={position / 1000:.1f}s advancing={position != self._last_logged_position}")
-            self._last_logged_position = position
-            is_rtsp = self.current_stream_url.lower().startswith("rtsp://")
-
-            if state in (vlc.State.Ended, vlc.State.Error):
-                self._start_reconnect(f"VLC_{state_name.upper()}")
-            elif state == vlc.State.Buffering and not is_rtsp:
-                if self._buffering_since is None:
-                    self._buffering_since = now
-                elif now - self._buffering_since > 5:
-                    debug_log(f"[{self.stream_title}] BUFFER_STALL duration={now - self._buffering_since:.1f}s")
-                    self._start_reconnect("BUFFER_TIMEOUT")
-            else:
-                self._buffering_since = None
-                if not is_rtsp:
-                    if self._last_position is None or position > self._last_position:
-                        self._last_progress_at = now
-                    elif state == vlc.State.Playing and now - self._last_progress_at > 5:
-                        debug_log(f"[{self.stream_title}] PLAYBACK_STALL duration={now - self._last_progress_at:.1f}s")
-                        self._start_reconnect("POSITION_TIMEOUT")
-                self._last_position = position
-
-            if not self._dragging and not self._is_reconnecting:
-                length = self.player.get_length()
-                if length > 0:
-                    self.time_slider.set(self.player.get_time() / length * 1000)
-
+def _safe_focus_set(self):
+    try:
         if self.winfo_exists():
-            self.after(500, self._update_loop)
+            _original_focus_set(self)
 
-    def _start_reconnect(self, reason="UNKNOWN"):
-        if self._stopped or self._is_reconnecting:
-            return
-        self._is_reconnecting = True
-        self._recovery_position = self.player.get_time()
-        debug_log(f"[{self.stream_title}] RECONNECT reason={reason} runtime={time.monotonic() - self._started_at:.1f}s")
-        self._restart_current_media()
-
-    def _restart_current_media(self):
-        """Give VLC a chance to recover without fetching a new URL."""
-        try:
-            debug_log(f"[{self.stream_title}] LOCAL_RESTART requested")
-            self.player.stop()
-            self.player.play()
-            self.after(5000, self._check_local_recovery)
-        except Exception as exc:
-            print(f"[{self.original_url}] Local VLC recovery failed: {exc}")
-            self.reconnect_stream()
-
-    def _check_local_recovery(self):
-        if self._stopped or not self.winfo_exists():
-            return
-        position = self.player.get_time()
-        is_rtsp = self.current_stream_url.lower().startswith("rtsp://")
-        position_changed = position != self._recovery_position
-        if self.player.get_state() == vlc.State.Playing and (is_rtsp or position_changed):
-            self._last_position = position
-            self._last_progress_at = time.monotonic()
-            self._is_reconnecting = False
-            return
-        self.reconnect_stream()
-
-    def reconnect_stream(self):
-        def _reconnect():
-            try:
-                debug_log(f"[{self.stream_title}] RESOLVE_RECONNECT starting original={redact_url(self.original_url)}")
-                new_url, _, headers = resolve_stream(self.original_url)
-                self.after(0, lambda: self._apply_reconnect(new_url, headers))
-            except Exception as exc:
-                print(f"[{self.original_url}] Reconnect failed: {exc}")
-                debug_log(f"[{self.stream_title}] RESOLVE_RECONNECT failed error={exc!r}")
-                self.after(5000, self._retry_reconnect)
-
-        threading.Thread(target=_reconnect, daemon=True).start()
-
-    def _retry_reconnect(self):
-        if self._stopped or not self.winfo_exists():
-            return
-        self.reconnect_stream()
-
-    def _apply_reconnect(self, new_url, headers):
-        if self._stopped or not self.winfo_exists():
-            return
-        try:
-            debug_log(f"[{self.stream_title}] RECONNECT_APPLY url={redact_url(new_url)}")
-            self._set_media(new_url, headers)
-            self.player.play()
-            self._last_position = None
-            self._last_progress_at = time.monotonic()
-            self._buffering_since = None
-        except Exception as exc:
-            print(f"Failed to restart stream: {exc}")
-        finally:
-            self._is_reconnecting = False
-
-    def stop(self):
-        debug_log(f"[{self.stream_title}] STOP runtime={time.monotonic() - self._started_at:.1f}s")
-        self._stopped = True
-        self.gif_buffer.stop()
-        self.player.stop()
-        media = self.player.get_media()
-        if media:
-            media.release()
-        self.destroy()
+    except tk.TclError as exc:
+        if "bad window path name" not in str(exc):
+            raise
 
 
-class WebpOptionsDialog(ctk.CTkToplevel):
-    """Native animated WebP settings dialog for an individual stream."""
-
-    def __init__(self, master, on_create):
-        super().__init__(master)
-        self.title("Create WebP")
-        self.geometry("300x180")
-        self.resizable(False, False)
-        self.transient(master.winfo_toplevel())
-        self.grab_set()
-        self.on_create = on_create
-        self.speed_up = tk.BooleanVar(value=False)
-
-        ctk.CTkLabel(self, text="Create WebP", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w", padx=20, pady=(18, 10))
-        ctk.CTkLabel(self, text="Duration (seconds)").pack(anchor="w", padx=20)
-        self.duration_entry = ctk.CTkEntry(self)
-        self.duration_entry.insert(0, "30")
-        self.duration_entry.pack(fill="x", padx=20, pady=(4, 8))
-        ctk.CTkCheckBox(self, text="Speed up", variable=self.speed_up).pack(anchor="w", padx=20)
-        ctk.CTkButton(self, text="Create", command=self.create).pack(side="right", padx=20, pady=14)
-
-    def create(self):
-        try:
-            duration = max(1, min(60, int(self.duration_entry.get())))
-        except ValueError:
-            messagebox.showerror("Invalid duration", "Enter a whole number from 1 to 60.", parent=self)
-            return
-        self.grab_release()
-        self.destroy()
-        self.on_create(duration, self.speed_up.get())
-
+tk.Misc.focus_set = _safe_focus_set
+tk.Misc.focus = _safe_focus_set
 
 class PlayerWindow(ctk.CTkToplevel):
     """A resizable window containing any number of stream/placeholder panes."""
 
-    def __init__(self, master, title=f"{APP_TITLE} Window", instance=None):
+    def __init__(self, master, title=f"{APP_TITLE} Window"):
         super().__init__(master)
         self.title(title)
         self.iconbitmap(ICON_FILE)
         self.geometry("380x280")
         self.minsize(380, 280)
-        self.vlc_instance = instance or master.vlc_instance
         self.panes = []
         self._open_generation = 0
+        self._identify_popup = None
+        self._identify_after_id = None
         self._layout_size_count = 1
         self.grid_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.grid_frame.pack(fill="both", expand=True, padx=0, pady=0)
         self.bind("<FocusIn>", lambda _event: master.set_active_window(self))
+        self.bind("<Unmap>", self._on_identifier_unmap, add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    def add_stream(self, stream_url, title, headers=None, original_url="", slot_index=None):
-        box_number = (slot_index + 1) if slot_index is not None else None
-        pane = StreamPane(
-            self.grid_frame, stream_url, title, headers, original_url, self.vlc_instance, box_number=box_number
+    def add_stream(
+        self,
+        stream_url,
+        title,
+        headers=None,
+        original_url="",
+        slot_index=None,
+        credit_url=None,
+    ):
+        box_number = (
+            slot_index + 1
+            if slot_index is not None
+            else None
         )
+
+        pane = StreamPane(
+            self.grid_frame,
+            stream_url,
+            title,
+            headers=headers,
+            original_url=original_url,
+            box_number=box_number,
+            credit_url=credit_url,
+        )
+
         self.panes.append(pane)
         self._configure_layout()
 
@@ -424,51 +108,133 @@ class PlayerWindow(ctk.CTkToplevel):
     def set_layout_size_count(self, feed_count):
         self._layout_size_count = max(1, feed_count)
 
+    def show_feed_identifier(self, text, x, y):
+        self.hide_feed_identifier()
+
+        if not self.winfo_ismapped():
+            return
+
+        popup = tk.Toplevel(self)
+        self._identify_popup = popup
+
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.transient(self)
+        popup.title("Downlink Feed Identifier")
+        popup.configure(bg="#15171a")
+
+        try:
+            popup.attributes("-toolwindow", True)
+        except tk.TclError:
+            pass
+
+        tk.Label(
+            popup,
+            text=text,
+            font=("Segoe UI", 14, "bold"),
+            fg="#ffffff",
+            bg="#15171a",
+            padx=16,
+            pady=8,
+        ).pack()
+
+        popup.geometry(f"{x:+d}{y:+d}")
+        popup.deiconify()
+        popup.lift()
+
+        self._identify_after_id = self.after(
+            1500,
+            self.hide_feed_identifier
+        )
+
+    def _on_identifier_unmap(self, event):
+        if event.widget is self:
+            self.hide_feed_identifier()
+
+    def hide_feed_identifier(self):
+        if self._identify_after_id is not None:
+            try:
+                self.after_cancel(self._identify_after_id)
+            except tk.TclError:
+                pass
+
+            self._identify_after_id = None
+
+        popup = self._identify_popup
+        self._identify_popup = None
+
+        if popup is not None:
+            try:
+                popup.destroy()
+            except tk.TclError:
+                pass
+
     def _configure_layout(self):
         self.grid_frame.update_idletasks()
+
         pane_count = len(self.panes)
+
         if pane_count == 0:
             return
 
-        # Use the TRUE total slot count (not len(self.panes)) for the grid
-        # math -- the combined YouTube pane is a single widget in self.panes
-        # but visually represents several slots at once, so basing the grid
-        # on len(self.panes) undercounts how many cells the window actually
-        # needs and throws off every other pane's proportions.
         total_slots = max(self._layout_size_count, pane_count)
+
         columns, rows = self._grid_dimensions(total_slots)
+
         cell_width = 1.0 / columns
         cell_height = 1.0 / rows
 
+        # Reset existing pane positions
         for item in self.panes:
-            item.place_forget()
+            if item.winfo_exists():
+                item.place_forget()
 
-        # The combined YouTube pane (if present) already lays its own feeds
-        # out internally using this same slot_count/grid math, so it should
-        # span the WHOLE grid area rather than being squeezed into "1 of N
-        # panes". Every other real pane (a VLC stream or an empty-slot
-        # placeholder) is then placed on top of it at its own true slot
-        # position, covering whatever the combined pane renders underneath
-        # at that particular cell.
-        youtube_pane = next((item for item in self.panes if isinstance(item, YouTubeBrowser)), None)
-        other_panes = [item for item in self.panes if item is not youtube_pane]
+        # Find the combined YouTube browser
+        youtube_pane = next(
+            (
+                item for item in self.panes
+                if isinstance(item, YouTubeBrowser)
+            ),
+            None
+        )
 
+        # YouTube handles its own internal grid and placeholders
         if youtube_pane is not None:
-            youtube_pane.place(relx=0, rely=0, relwidth=1.0, relheight=1.0)
+            youtube_pane.place(
+                relx=0,
+                rely=0,
+                relwidth=1.0,
+                relheight=1.0
+            )
 
-        for item in other_panes:
+        for item in self.panes:
+
+            if item is youtube_pane:
+                continue
+
+            # Do not overlay native placeholders on YouTube
+            if (
+                youtube_pane is not None
+                and isinstance(item, PlaceholderPane)
+            ):
+                continue
+
             box_number = getattr(item, "box_number", None)
+
             if box_number is None:
                 continue
+
             index = box_number - 1
             row = index // columns
             col = index % columns
+
             item.place(
                 relx=col * cell_width,
                 rely=row * cell_height,
                 relwidth=cell_width,
                 relheight=cell_height,
             )
+
             item.lift()
 
         self.resize_for_count(total_slots)
@@ -491,9 +257,32 @@ class PlayerWindow(ctk.CTkToplevel):
 
     def _on_close(self):
         self._open_generation += 1
-        for pane in self.panes:
+        self.hide_feed_identifier()
+
+        popup = getattr(self, "loading_popup", None)
+
+        if popup is not None and popup.winfo_exists():
+            popup.close()
+
+        for pane in list(self.panes):
+            if not pane.winfo_exists():
+                continue
+
             if hasattr(pane, "stop"):
                 pane.stop()
+            else:
+                pane.destroy()
+
+        self.panes.clear()
+
+        playback_id = getattr(self, "playback_id", None)
+
+        if self.master.windows.get(playback_id) is self:
+            self.master.windows.pop(playback_id, None)
+
+        if self.master.active_window is self:
+            self.master.active_window = None
+
         self.destroy()
 
 class FeedSidebarTile(ctk.CTkFrame):
@@ -576,7 +365,7 @@ class LoadingPopup(tk.Toplevel):
         self.target_window = target_window
         self.configure(bg="#202329")
         self.overrideredirect(True)
-        self.attributes("-topmost", True)
+        self.attributes("-topmost", False)
         self.transient(master)
 
         self.total = max(1, total_streams)
@@ -660,16 +449,6 @@ class LoadingPopup(tk.Toplevel):
         self.update()
         self.lift()
 
-        try:
-            self.focus_force()
-        except tk.TclError:
-            pass
-
-        try:
-            self.grab_set()
-        except tk.TclError:
-            pass
-
         self._poll_id = self.after(50, self._poll_updates)
 
     def mark_done(self):
@@ -706,11 +485,6 @@ class LoadingPopup(tk.Toplevel):
     def close(self):
         if self._closing is False:
             self._closing = True
-
-        try:
-            self.grab_release()
-        except tk.TclError:
-            pass
 
         try:
             if self._poll_id is not None:
@@ -771,6 +545,7 @@ class OutputTile(ctk.CTkFrame):
         self.preview = ctk.CTkFrame(self, fg_color="#17191d", corner_radius=2)
         self.preview.pack(fill="x", padx=10, pady=(10, 0))
         self._highlighted = False
+        self._highlighted_slot = None
         self._slot_cells = {}
 
         header = ctk.CTkFrame(self, fg_color="transparent")
@@ -842,11 +617,19 @@ class OutputTile(ctk.CTkFrame):
         return None
 
     def set_slot_highlight(self, index):
-        for slot_index, cell in self._slot_cells.items():
-            cell.configure(
-                border_width=2 if slot_index == index else 0,
-                border_color="#2f8cff"
-            )
+        # Redraw only the cells whose highlight actually changes, not every
+        # preview cell on every mouse-motion event.
+        if index == self._highlighted_slot:
+            return
+        previous = self._highlighted_slot
+        self._highlighted_slot = index
+        for slot in (previous, index):
+            cell = self._slot_cells.get(slot)
+            if cell is not None and cell.winfo_exists():
+                cell.configure(
+                    border_width=2 if slot == index else 0,
+                    border_color="#2f8cff",
+                )
 
     def set_drop_highlight(self, enabled):
         if enabled == self._highlighted:
@@ -863,6 +646,7 @@ class OutputTile(ctk.CTkFrame):
 
         feed_names = self.playback.setdefault("feeds", [None])
         self.count_var.set(str(len(feed_names)))
+        self._highlighted_slot = None
         self._slot_cells = {}
 
         playback_name = self.playback.get("name", "Output")
@@ -960,6 +744,9 @@ class OutputTile(ctk.CTkFrame):
         else:
             return
 
+        if count == len(self.playback["feeds"]):
+            return
+
         self.app.save_data()
         self.app.render_feeds()
         self.app.render_playbacks()
@@ -994,20 +781,11 @@ class MainWindow(ctk.CTk):
 
     def __init__(self):
         super().__init__()
-        self.title(f"{APP_TITLE} Hub")
+        self.title(f"{APP_TITLE}")
         self.youtube_signed_in = youtube_signed_in()
         self.iconbitmap(ICON_FILE)
         self.geometry("1180x760")
         self.minsize(900, 600)
-        self.vlc_instance = vlc.Instance([
-            "--no-xlib",
-            "--avcodec-hw=none",
-            "--vout=direct3d11",
-            "--network-caching=500",
-            "--live-caching=500",
-        ])
-        if not self.vlc_instance:
-            raise RuntimeError("Failed to initialize libVLC instance.")
 
         self.feeds, self.playbacks = self._load_data()
         self.windows = {}
@@ -1020,10 +798,21 @@ class MainWindow(ctk.CTk):
         self._drag_source = None
         self._drag_feed_start = None
         self._drag_active = False
-        self._drag_ghost = None
+        self._drag_watch_id = None
+        self._drag_release_seen_at = None
+        self._drag_finishing = False
         self._build_ui()
         self.render_feeds()
         self.render_playbacks()
+
+        self.protocol(
+            "WM_DELETE_WINDOW",
+            self._on_app_close
+        )
+        # Fallback for releases that reach the Hub rather than the source tile.
+        self.bind("<ButtonRelease-1>", self._on_hub_drag_release, add="+")
+        self.bind("<Escape>", self._on_drag_escape, add="+")
+        self.bind("<Unmap>", self._on_hub_unmap, add="+")
 
     def toggle_youtube_account(self):
         if self.youtube_signed_in:
@@ -1153,6 +942,15 @@ class MainWindow(ctk.CTk):
             command=self.add_feed
         ).pack(side="right", pady=7)
 
+        # A stationary label in the header replaces the moving drag ghost.
+        # Reserve the space permanently so dragging never shifts the UI.
+        self._drag_indicator = ctk.CTkLabel(
+            top, text="", anchor="w", height=28,
+            text_color="#80b8ff",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self._drag_indicator.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.pack(fill="both", expand=True)
 
@@ -1208,6 +1006,10 @@ class MainWindow(ctk.CTk):
             json.dump({"feeds": self.feeds, "playbacks": self.playbacks}, file, indent=2)
 
     def render_feeds(self):
+        # An asynchronous thumbnail update can destroy the widget that owns
+        # the mouse press. Cancel before replacing it unless committing a drop.
+        if self._drag_feed is not None and not self._drag_finishing:
+            self._cancel_feed_drag()
         for child in self.feed_area.winfo_children():
             child.destroy()
 
@@ -1235,6 +1037,8 @@ class MainWindow(ctk.CTk):
                 self.load_thumbnail(tile.thumbnail, feed, (72, 78))
 
     def render_playbacks(self):
+        if self._drag_feed is not None and not self._drag_finishing:
+            self._cancel_feed_drag()
         for child in self.output_area.winfo_children():
             child.destroy()
 
@@ -1304,7 +1108,8 @@ class MainWindow(ctk.CTk):
     def add_feed(self):
         ThemedForm(
             self, "Add saved feed",
-            [("name", "Name", ""), ("url", "Link", "https://..."), ("group", "Group", "Feeds")],
+            [("name", "Name", ""), ("url", "Link", "https://..."),
+             ("credit_url", "Credit link", ""), ("group", "Group", "Feeds")],
             self.finish_feed
         )
 
@@ -1312,6 +1117,7 @@ class MainWindow(ctk.CTk):
         self.feeds.append({
             "name": values["name"],
             "url": values["url"],
+            "credit_url": values.get("credit_url", ""),
             "group": values.get("group") or "Feeds",
             "thumbnail": None,
         })
@@ -1325,6 +1131,7 @@ class MainWindow(ctk.CTk):
             [
                 ("name", "Name", feed.get("name", "")),
                 ("url", "Link", feed.get("url", "")),
+                ("credit_url", "Credit link", feed.get("credit_url") or ""),
                 ("group", "Group", feed.get("group", "Feeds")),
             ],
             lambda values: self.finish_edit_feed(feed, values),
@@ -1338,6 +1145,7 @@ class MainWindow(ctk.CTk):
         feed.update({
             "name": new_name,
             "url": values["url"],
+            "credit_url": values.get("credit_url", ""),
             "group": values.get("group") or "Feeds",
         })
         if old_name != new_name:
@@ -1502,12 +1310,13 @@ class MainWindow(ctk.CTk):
             del assigned[feed_count:]
 
         playback["name"] = new_name
-        window = self.windows.pop(old_name, None)
+        window = self.windows.get(id(playback))
+
         if window is not None and window.winfo_exists():
             window.title(new_name)
+
             if hasattr(window, "_titlebar"):
                 window._titlebar.title_label.configure(text=new_name)
-            self.windows[new_name] = window
 
         self.save_data()
         self.render_feeds()
@@ -1536,13 +1345,60 @@ class MainWindow(ctk.CTk):
         self.render_playbacks()
 
     def begin_feed_drag(self, feed, x, y, source=None):
+        if self._drag_finishing:
+            return
+        self._cancel_feed_drag()
         self._drag_feed = feed
         self._drag_source = source
         self._drag_feed_start = (x, y)
         self._drag_active = False
+        # Windows can lose a release when the originating tile is destroyed
+        # or the cursor leaves the application. Cancel stale gestures safely.
+        if platform.system() == "Windows":
+            self._drag_watch_id = self.after(75, self._watch_feed_drag)
+
+    def _watch_feed_drag(self):
+        self._drag_watch_id = None
+        if self._drag_feed is None or self._drag_finishing:
+            return
+        if not self.winfo_ismapped():
+            self._cancel_feed_drag()
+            return
+        try:
+            # VK_LBUTTON; the high bit reports whether the button is down.
+            # Respect Windows' swapped primary mouse button setting.
+            user32 = ctypes.windll.user32
+            button = 0x02 if user32.GetSystemMetrics(23) else 0x01
+            pressed = bool(user32.GetAsyncKeyState(button) & 0x8000)
+        except (OSError, AttributeError):
+            return
+        if pressed:
+            self._drag_release_seen_at = None
+        elif self._drag_release_seen_at is None:
+            # Allow the normal Tk ButtonRelease event time to be delivered.
+            self._drag_release_seen_at = time.monotonic()
+        elif time.monotonic() - self._drag_release_seen_at >= 0.1:
+            # A missed release must NOT move a feed to whatever happens to
+            # be underneath the pointer. Safely discard the stale gesture.
+            self._cancel_feed_drag()
+            return
+        self._drag_watch_id = self.after(75, self._watch_feed_drag)
+
+    def _on_hub_drag_release(self, event):
+        if self._drag_feed is not None and not self._drag_finishing:
+            self.end_feed_drag(event.x_root, event.y_root)
+
+    def _on_drag_escape(self, _event=None):
+        if self._drag_feed is not None and not self._drag_finishing:
+            self._cancel_feed_drag()
+            return "break"
+
+    def _on_hub_unmap(self, event):
+        if event.widget is self and not self._drag_finishing:
+            self._cancel_feed_drag()
 
     def update_feed_drag(self, x, y):
-        if self._drag_feed is None or self._drag_feed_start is None:
+        if self._drag_feed is None or self._drag_feed_start is None or self._drag_finishing:
             return
 
         sx, sy = self._drag_feed_start
@@ -1550,45 +1406,45 @@ class MainWindow(ctk.CTk):
             if abs(x - sx) + abs(y - sy) < 10:
                 return
             self._drag_active = True
-            self._create_drag_ghost(self._drag_feed.get("name", "Feed"))
+            self._drag_indicator.configure(
+                text=f"Dragging: {self._drag_feed.get('name', 'Feed')}"
+            )
 
-        if self._drag_ghost is not None:
-            self._drag_ghost.geometry(f"+{x + 14}+{y + 14}")
         self._update_drop_target(x, y)
 
     def end_feed_drag(self, x, y):
-        if self._drag_feed is None:
+        if self._drag_feed is None or self._drag_finishing:
             return
-        if self._drag_active:
-            self._drop_feed_at_point(self._drag_feed, x, y)
-        self._clear_drop_highlights()
-        self._destroy_drag_ghost()
+        self._drag_finishing = True
+        try:
+            if self._drag_active:
+                self._drop_feed_at_point(self._drag_feed, x, y)
+        finally:
+            # Even if saving, rendering or opening a playback fails, the
+            # overlay and drag state cannot remain on screen.
+            self._drag_finishing = False
+            self._cancel_feed_drag()
+
+    def _cancel_feed_drag(self):
+        watch_id = self._drag_watch_id
+        self._drag_watch_id = None
+        self._drag_release_seen_at = None
+        if watch_id is not None:
+            try:
+                self.after_cancel(watch_id)
+            except tk.TclError:
+                pass
+
         self._drag_feed = None
         self._drag_source = None
         self._drag_feed_start = None
         self._drag_active = False
-
-    def _create_drag_ghost(self, name):
-        self._destroy_drag_ghost()
-        ghost = ctk.CTkToplevel(self)
-        ghost.overrideredirect(True)
-        ghost.attributes("-topmost", True)
-        ghost.attributes("-alpha", 0.88)
-        ghost.configure(fg_color="#2f8cff")
-        ctk.CTkLabel(
-            ghost, text=f"  {name}  ", text_color="white", fg_color="#2f8cff",
-            font=ctk.CTkFont(size=12, weight="bold")
-        ).pack(padx=1, pady=1)
-        ghost.update_idletasks()
-        self._drag_ghost = ghost
-
-    def _destroy_drag_ghost(self):
-        if self._drag_ghost is not None:
-            try:
-                self._drag_ghost.destroy()
-            except tk.TclError:
-                pass
-            self._drag_ghost = None
+        try:
+            self._drag_indicator.configure(text="")
+            self._clear_drop_highlights()
+        except tk.TclError:
+            # A tile may already have been destroyed during a refresh.
+            pass
 
     def _update_drop_target(self, x, y):
         target = None
@@ -1671,35 +1527,71 @@ class MainWindow(ctk.CTk):
             return
         self.status.configure(text="Add a preset slot before assigning this feed.")
 
+    def _on_app_close(self):
+        self._cancel_feed_drag()
+        for window in list(self.windows.values()):
+            if window.winfo_exists():
+                window._on_close()
+
+        release_vlc_instance()
+        self.destroy()
+
     def open_playback(self, playback):
-        # Use a stable key (e.g., playback name or unique ID) instead of id(playback)
-        playback_id = playback.get("name", id(playback))
-        
+        playback_id = id(playback)
+
         window = self.windows.get(playback_id)
+
         if window is None or not window.winfo_exists():
-            window = PlayerWindow(self, title=playback["name"], instance=self.vlc_instance)
+            window = PlayerWindow(
+                self,
+                title=playback["name"]
+            )
+
             self.windows[playback_id] = window
+            window.playback_id = playback_id
+            window.loading_popup = None
+
         else:
-            # Increment generation counter to invalidate any pending async resolves
+            window.hide_feed_identifier()
+            # Invalidate previous stream loading requests
             window._open_generation += 1
-            
-            # Destroy active pane widgets explicitly, not just clear the list
+
+            # Close any previous loading popup
+            popup = getattr(window, "loading_popup", None)
+
+            if popup is not None and popup.winfo_exists():
+                popup.close()
+
+            # Stop and remove existing panes
             for pane in list(window.panes):
+                if not pane.winfo_exists():
+                    continue
+
                 if hasattr(pane, "stop"):
                     pane.stop()
-                if hasattr(pane, "destroy"):
+                else:
                     pane.destroy()
+
             window.panes.clear()
 
         generation = window._open_generation
         slots = playback.get("feeds", [])
+
         slot_feeds = [
-            next((item for item in self.feeds if item.get("name") == feed_name), None)
+            next(
+                (
+                    item for item in self.feeds
+                    if item.get("name") == feed_name
+                ),
+                None
+            )
             if feed_name else None
             for feed_name in slots
         ]
+
         youtube_feeds = [
-            (index, feed) for index, feed in enumerate(slot_feeds)
+            (index, feed)
+            for index, feed in enumerate(slot_feeds)
             if feed and is_youtube_url(feed.get("url", ""))
         ]
 
@@ -1707,31 +1599,26 @@ class MainWindow(ctk.CTk):
         window.resize_for_count(len(slots))
 
         assigned_feeds = [
-            next((item for item in self.feeds if item.get("name") == feed_name), None)
-            for feed_name in slots
+            feed for feed in slot_feeds
+            if feed and feed.get("url")
         ]
-        assigned_feeds = [feed for feed in assigned_feeds if feed and feed.get("url")]
 
-        loading_popup = LoadingPopup(self, len(assigned_feeds), window) if assigned_feeds else None
+        loading_popup = (
+            LoadingPopup(self, len(assigned_feeds), window)
+            if assigned_feeds else None
+        )
+
+        window.loading_popup = loading_popup
 
         if loading_popup is not None:
             window.withdraw()
-            loading_popup.update_idletasks()
-            loading_popup.update()
-            loading_popup.focus_force()
         else:
             window.deiconify()
-            window.focus_force()
+            window.lift()
 
-        for index, feed_name in enumerate(slots):
-            box_number = index + 1
-            if not feed_name:
-                window.add_placeholder(box_number)
-                continue
-
-            feed = slot_feeds[index]
-            if not feed:
-                window.add_placeholder(box_number)
+        for index, feed in enumerate(slot_feeds):
+            if not feed or not feed.get("url"):
+                window.add_placeholder(index + 1)
                 continue
 
             if is_youtube_url(feed.get("url", "")):
@@ -1740,29 +1627,37 @@ class MainWindow(ctk.CTk):
             else:
                 threading.Thread(
                     target=self.resolve_and_add,
-                    args=(feed, window, generation, loading_popup, index),
-                    daemon=True,
+                    args=(
+                        feed,
+                        window,
+                        generation,
+                        loading_popup,
+                        index
+                    ),
+                    daemon=True
                 ).start()
 
         if youtube_feeds:
-            window.add_youtube_feeds(youtube_feeds, len(slots), generation=generation)
+            window.add_youtube_feeds(
+                youtube_feeds,
+                len(slots),
+                generation=generation
+            )
 
     def show_playback_window(self, window):
         if window is None or not window.winfo_exists():
             return
+
         try:
             window.deiconify()
-        except tk.TclError:
-            pass
-        try:
-            window.focus_force()
+            window.lift()
         except tk.TclError:
             pass
 
     def refresh_open_playback(self, playback):
-        # Use a stable key (e.g., playback name or unique ID) instead of id(playback)
-        playback_id = playback.get("name", id(playback))
+        playback_id = id(playback)
         window = self.windows.get(playback_id)
+
         if window is not None and window.winfo_exists():
             self.open_playback(playback)
 
@@ -1785,7 +1680,7 @@ class MainWindow(ctk.CTk):
                 self.after(0, self.render_playbacks)
 
             self.after(0, lambda: self._add_resolved_stream(
-                window, generation, stream_url, feed["name"], headers, feed["url"], slot_index
+                window, generation, stream_url, feed["name"], headers, feed["url"], slot_index, feed.get("credit_url")
             ))
         except Exception as exc:
             debug_log(f"[{feed['name']}] RESOLVE_FEED failed error={exc!r}")
@@ -1808,16 +1703,16 @@ class MainWindow(ctk.CTk):
             and any(current is window for current in self.windows.values())
         )
 
-    def _add_resolved_stream(self, window, generation, stream_url, title, headers, original_url, slot_index=None):
+    def _add_resolved_stream(self, window, generation, stream_url, title, headers, original_url, slot_index=None, credit_url=None):
         if self._is_current_playback(window, generation):
-            window.add_stream(stream_url, title, headers=headers, original_url=original_url, slot_index=slot_index)
+            window.add_stream(stream_url, title, headers=headers, original_url=original_url, slot_index=slot_index, credit_url=credit_url)
 
 
 class ThemedForm(ctk.CTkToplevel):
     def __init__(self, master, title, fields, on_submit):
         super().__init__(master)
         self.title(title)
-        self.geometry("460x270")
+        self.geometry(f"460x{max(270, 140 + len(fields) * 42)}")
         self.resizable(False, False)
         self.transient(master)
         self.grab_set()
@@ -1830,9 +1725,10 @@ class ThemedForm(ctk.CTkToplevel):
         for key, label, value in fields:
             row = ctk.CTkFrame(self, fg_color="transparent")
             row.pack(fill="x", padx=24, pady=5)
-            ctk.CTkLabel(row, text=label, width=80, anchor="w").pack(side="left")
-            entry = ctk.CTkEntry(row)
-            entry.insert(0, value)
+            ctk.CTkLabel(row, text=label, width=88, anchor="w").pack(side="left")
+            entry = ctk.CTkEntry(row, placeholder_text="Optional — uses Link if blank" if key == "credit_url" else "")
+            if value:
+                entry.insert(0, value)
             entry.pack(side="left", fill="x", expand=True)
             self.entries[key] = entry
         actions = ctk.CTkFrame(self, fg_color="transparent")
@@ -1844,7 +1740,7 @@ class ThemedForm(ctk.CTkToplevel):
 
     def submit(self):
         values = {key: entry.get().strip() for key, entry in self.entries.items()}
-        if all(values.values()):
+        if all(value for key, value in values.items() if key != "credit_url"):
             self.grab_release()
             self.destroy()
             self.on_submit(values)
