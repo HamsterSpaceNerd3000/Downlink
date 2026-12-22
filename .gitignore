@@ -65,6 +65,7 @@ downlink-youtube-*/
 *.temp
 *.part
 *.bak
+*.spec
 
 # Downlink generated captures
 downlink-*.webp
