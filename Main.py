@@ -13,6 +13,8 @@ from urllib.request import urlopen
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
+from updater import UpdateManager
+
 import customtkinter as ctk
 
 from vlc_player import StreamPane, release_vlc_instance
@@ -866,6 +868,17 @@ class MainWindow(ctk.CTk):
         self._build_ui()
         self.render_feeds()
         self.render_playbacks()
+
+        self.updater = UpdateManager(
+            self,
+            self._on_app_close,
+        )
+
+        self.after(
+            1500,
+            self.updater.check,
+        )
+
         self.playback_settings = load_playback_settings()
         self._settings_window = None
 
@@ -1093,7 +1106,7 @@ class MainWindow(ctk.CTk):
         self._settings_window = window
 
         window.title("Downlink Settings")
-        window.geometry("420x200")
+        window.geometry("420x245")
         window.resizable(False, False)
         window.transient(self)
 
@@ -1159,6 +1172,19 @@ class MainWindow(ctk.CTk):
             window.destroy()
 
             self._settings_window = None
+
+        ctk.CTkButton(
+            window,
+            text="Check for updates",
+            command=lambda: self.updater.check(
+                manual=True
+            ),
+
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=(4, 8),
+        )
 
         ctk.CTkButton(
             window,
@@ -1693,12 +1719,19 @@ class MainWindow(ctk.CTk):
         self.status.configure(text="Add a preset slot before assigning this feed.")
 
     def _on_app_close(self):
+
+        self.updater.close()
+
         self._cancel_feed_drag()
+
         for window in list(self.windows.values()):
+
             if window.winfo_exists():
+
                 window._on_close()
 
         release_vlc_instance()
+
         self.destroy()
 
     def open_playback(self, playback):

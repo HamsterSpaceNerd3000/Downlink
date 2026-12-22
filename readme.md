@@ -25,8 +25,8 @@ Originally designed for spaceflight and launch coverage, Downlink brings streams
 ### Download Downlink
 
 1. Download the latest version from the **Releases** section of this repository.
-2. If the release is provided as a ZIP archive, extract its contents into a folder of your choice.
-3. Launch `Downlink.exe`.
+2. Download the installer for your desired version.
+3. Launch `Downlink Installer.exe`.
 
 Downlink is distributed as a standalone Windows application. **Installing Python is not required.**
 
@@ -35,9 +35,8 @@ Keep any accompanying files and folders together with the executable.
 ### System Requirements
 
 - Windows 10 or Windows 11.
-- Microsoft Edge WebView2 Runtime.
 - VLC Media Player or the required LibVLC runtime.
-- FFmpeg for certain streaming sources, if not included with your release.
+- FFmpeg is required to run non-YouTube streams.
 - An active internet connection.
 
 ## Getting Started
