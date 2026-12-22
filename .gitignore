@@ -1,0 +1,75 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python testing and tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build and distribution
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# IDEs and editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# macOS
+.DS_Store
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets.json
+
+# Downlink local settings
+playback_settings.json
+youtube_session.json
+
+# YouTube authentication and browser profiles
+youtube_cookies.txt
+cookies.txt
+youtube_profile/
+downlink-youtube-*/
+
+# Logs
+*.log
+*.log.*
+
+# Temporary files
+*.tmp
+*.temp
+*.part
+*.bak
+
+# Downlink generated captures
+downlink-*.webp
+captures/
+exports/
+
+# Crash dumps
+*.dmp

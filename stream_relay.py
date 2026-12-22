@@ -28,10 +28,25 @@ def _under(host: str, domain: str) -> bool:
 
 def is_replay_url(stream_url: str) -> bool:
     parsed = urlsplit(stream_url)
-    return (
-        any(value.lower() == "replay" for value in parse_qs(parsed.query).get("type", []))
-        or "periscope-replays" in parsed.path.lower()
-    )
+
+    stream_types = {
+        value.lower()
+        for value in parse_qs(parsed.query).get("type", [])
+    }
+
+    # Explicit stream type overrides the CDN path.
+    if "live" in stream_types:
+        return False
+
+    if "replay" in stream_types:
+        return True
+
+    path = parsed.path.lower()
+
+    if "dynamic_lowlatency" in path:
+        return False
+
+    return "periscope-replays" in path
 
 
 def needs_relay(original_url: str, stream_url: str) -> bool:
@@ -70,10 +85,24 @@ def build_command(executable: str, stream_url: str, headers: dict, replay: bool)
         raise ValueError("The HLS relay accepts HTTP(S) sources only.")
     cmd = [executable, "-hide_banner", "-loglevel", "warning", "-nostdin", "-rw_timeout", "15000000"]
     if replay:
-        # Match the successful standalone test: do not download the entire replay at once.
-        cmd += ["-re", "-live_start_index", "0"]
+        cmd += [
+            "-re",
+            "-live_start_index", "0"
+        ]
+
     else:
-        cmd += ["-live_start_index", "-3"]
+        low_latency = (
+            "lowlatency" in urlsplit(stream_url).path.lower()
+        )
+
+        cmd += [
+            "-live_start_index", "-5" if low_latency else "-3",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_on_http_error", "429,500,502,503,504",
+            "-reconnect_delay_max", "3",
+        ]
     # Forward extraction headers, but let FFmpeg manage connection-specific fields.
     blocked = {"host", "connection", "content-length", "transfer-encoding", "range", "accept-encoding", "proxy-authorization", "keep-alive", "te", "trailer", "upgrade"}
     lines = []

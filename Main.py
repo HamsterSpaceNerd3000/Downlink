@@ -25,6 +25,10 @@ from app_support import (
 )
 from streaming import is_youtube_url, redact_url, resolve_stream, youtube_video_id
 from youtube_player import YouTubeBrowser, run_youtube_account, youtube_signed_in
+from playback_settings import (
+    load_playback_settings,
+    save_playback_settings,
+)
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -64,6 +68,32 @@ class PlayerWindow(ctk.CTkToplevel):
         self.bind("<FocusIn>", lambda _event: master.set_active_window(self))
         self.bind("<Unmap>", self._on_identifier_unmap, add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._fullscreen_browser = None
+        self.custom_controls = (
+            master.playback_settings["custom_controls"]
+        )
+
+    def set_youtube_fullscreen(self, browser, active):
+        self.set_pane_fullscreen(browser, active)
+
+
+    def set_pane_fullscreen(self, pane, active):
+        if pane not in self.panes or not pane.winfo_exists():
+            return
+
+        if active:
+            if self._fullscreen_browser is pane:
+                return
+
+            self._fullscreen_browser = pane
+
+        else:
+            if self._fullscreen_browser is not pane:
+                return
+
+            self._fullscreen_browser = None
+
+        self._configure_layout(resize=False)
 
     def add_stream(
         self,
@@ -88,6 +118,7 @@ class PlayerWindow(ctk.CTkToplevel):
             original_url=original_url,
             box_number=box_number,
             credit_url=credit_url,
+            custom_controls=self.custom_controls,
         )
 
         self.panes.append(pane)
@@ -101,7 +132,13 @@ class PlayerWindow(ctk.CTkToplevel):
     def add_youtube_feeds(self, feed_slots, slot_count, generation=None):
         if generation is not None and getattr(self, "_open_generation", None) != generation:
             return
-        yt_pane = YouTubeBrowser(self.grid_frame, feed_slots, slot_count, self.title())
+        yt_pane = YouTubeBrowser(
+            self.grid_frame,
+            feed_slots,
+            slot_count,
+            self.title(),
+            custom_controls=self.custom_controls,
+        )
         self.panes.append(yt_pane)
         self._configure_layout()
 
@@ -169,8 +206,31 @@ class PlayerWindow(ctk.CTkToplevel):
             except tk.TclError:
                 pass
 
-    def _configure_layout(self):
+    def _configure_layout(self, *, resize=True):
         self.grid_frame.update_idletasks()
+
+        active = self._fullscreen_browser
+
+        if (
+            active is not None
+            and active in self.panes
+            and active.winfo_exists()
+        ):
+            for item in self.panes:
+                if item is not active and item.winfo_exists():
+                    item.place_forget()
+
+            active.place(
+                relx=0,
+                rely=0,
+                relwidth=1,
+                relheight=1
+            )
+
+            active.lift()
+            return
+
+        self._fullscreen_browser = None
 
         pane_count = len(self.panes)
 
@@ -237,7 +297,8 @@ class PlayerWindow(ctk.CTkToplevel):
 
             item.lift()
 
-        self.resize_for_count(total_slots)
+        if resize:
+            self.resize_for_count(total_slots)
 
     def _grid_dimensions(self, pane_count):
         if pane_count <= 1:
@@ -258,6 +319,7 @@ class PlayerWindow(ctk.CTkToplevel):
     def _on_close(self):
         self._open_generation += 1
         self.hide_feed_identifier()
+        self._fullscreen_browser = None
 
         popup = getattr(self, "loading_popup", None)
 
@@ -804,6 +866,8 @@ class MainWindow(ctk.CTk):
         self._build_ui()
         self.render_feeds()
         self.render_playbacks()
+        self.playback_settings = load_playback_settings()
+        self._settings_window = None
 
         self.protocol(
             "WM_DELETE_WINDOW",
@@ -942,6 +1006,18 @@ class MainWindow(ctk.CTk):
             command=self.add_feed
         ).pack(side="right", pady=7)
 
+        ctk.CTkButton(
+            top,
+            text="Settings",
+            width=85,
+            height=28,
+            command=self.open_settings,
+        ).pack(
+            side="right",
+            padx=4,
+            pady=7,
+        )
+
         # A stationary label in the header replaces the moving drag ghost.
         # Reserve the space permanently so dragging never shifts the UI.
         self._drag_indicator = ctk.CTkLabel(
@@ -1004,6 +1080,95 @@ class MainWindow(ctk.CTk):
     def save_data(self):
         with open(FEEDS_FILE, "w", encoding="utf-8") as file:
             json.dump({"feeds": self.feeds, "playbacks": self.playbacks}, file, indent=2)
+
+    def open_settings(self):
+        existing = self._settings_window
+
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+
+        window = ctk.CTkToplevel(self)
+
+        self._settings_window = window
+
+        window.title("Downlink Settings")
+        window.geometry("420x200")
+        window.resizable(False, False)
+        window.transient(self)
+
+        value = tk.BooleanVar(
+            master=window,
+            value=self.playback_settings["custom_controls"],
+        )
+
+        ctk.CTkLabel(
+            window,
+            text="Playback",
+            font=ctk.CTkFont(size=19, weight="bold"),
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=(18, 12),
+        )
+
+        ctk.CTkSwitch(
+            window,
+            text="Use Downlink playback controls",
+            variable=value,
+        ).pack(
+            anchor="w",
+            padx=20,
+        )
+
+        ctk.CTkLabel(
+            window,
+            text="Applies when opening or reopening a playback.",
+            text_color="#a9aeb5",
+            wraplength=380,
+            justify="left",
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=(8, 12),
+        )
+
+        def save():
+            settings = {
+                **self.playback_settings,
+                "custom_controls": bool(value.get()),
+            }
+
+            try:
+                save_playback_settings(settings)
+
+            except OSError as exc:
+                messagebox.showerror(
+                    "Settings",
+                    str(exc),
+                    parent=window,
+                )
+                return
+
+            self.playback_settings = settings
+
+            self.status.configure(
+                text="Playback settings saved."
+            )
+
+            window.destroy()
+
+            self._settings_window = None
+
+        ctk.CTkButton(
+            window,
+            text="Save",
+            command=save,
+        ).pack(
+            anchor="e",
+            padx=20,
+            pady=(0, 10),
+        )
 
     def render_feeds(self):
         # An asynchronous thumbnail update can destroy the widget that owns
@@ -1562,6 +1727,8 @@ class MainWindow(ctk.CTk):
             if popup is not None and popup.winfo_exists():
                 popup.close()
 
+            window._fullscreen_browser = None
+
             # Stop and remove existing panes
             for pane in list(window.panes):
                 if not pane.winfo_exists():
@@ -1573,6 +1740,10 @@ class MainWindow(ctk.CTk):
                     pane.destroy()
 
             window.panes.clear()
+
+        window.custom_controls = (
+            self.playback_settings["custom_controls"]
+        )
 
         generation = window._open_generation
         slots = playback.get("feeds", [])
