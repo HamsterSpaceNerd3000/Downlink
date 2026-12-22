@@ -1,187 +1,240 @@
 # Downlink
 
-Downlink is a desktop multistream monitoring application designed for watching, organizing, and capturing multiple live feeds simultaneously.
+**All your live feeds. One place.**
 
-Originally designed for spaceflight and launch coverage, Downlink provides a unified interface for monitoring streams from different platforms without needing multiple browser tabs or media player windows.
+Downlink is a Windows desktop multistream monitoring application designed for watching, organizing, and capturing multiple live feeds simultaneously.
+
+Originally designed for spaceflight and launch coverage, Downlink brings streams from different platforms together into a single, customizable workspace without the need for multiple browser tabs or media players.
 
 ## Features
 
-### Feed Management
-- Create and organize a library of streaming feeds.
-- Customize feed names, thumbnails, and source credit links.
-- Drag and drop feeds into configurable playback layouts.
-- Save playback presets for reuse.
-- Import and export feed configurations.
-
-### Playback
-- Multiple independent playback windows.
-- Configurable multistream grid layouts.
-- Embedded YouTube playback.
-- Native VLC playback for supported non-YouTube streams.
-- Support for X broadcasts, HLS streams, and direct media URLs.
-- Individual feed fullscreen and identification.
-- Manual feed refresh and automatic VLC reconnection.
-
-### Playback Controls
-- Unified, hover-based playback interface.
-- Individual play, pause, mute, and volume controls.
-- Playback timeline and seeking for supported feeds.
-- YouTube live status and playback delay estimation.
-- Ability to return to the live broadcast.
-- Optional native or custom playback controls.
-
-### WebP Capture
-- Rolling video capture history for individual feeds.
-- Quick export of up to 30 seconds of available footage.
-- Configurable animated WebP exports.
-- Adjustable duration, resolution, quality, and playback speed.
-- Separate capture history for each feed.
-
-### Source Credits
-- Quickly copy formatted source credits to the clipboard.
-- Custom credit URLs independent of the playback source.
-- Consistent credit formatting across supported streaming platforms.
-
-## Supported Sources
-
-| Source | Playback Method |
-| --- | --- |
-| YouTube videos | Embedded WebView |
-| YouTube livestreams | Embedded WebView |
-| X broadcasts and replays | VLC / FFmpeg |
-| HLS streams | VLC / FFmpeg |
-| Direct media URLs | VLC |
-| RTSP streams | VLC |
-
-Source availability depends on the provider, stream permissions, and supported media formats.
+- Organize and manage a library of streaming feeds.
+- Create customizable multistream playback layouts.
+- Open multiple playback windows simultaneously.
+- Watch YouTube, X, and other supported streams together.
+- Independently control playback, audio, and volume.
+- Fullscreen individual feeds.
+- Refresh individual streams without restarting the entire playback window.
+- Monitor YouTube playback status and estimated delay.
+- Capture and export animated WebP clips.
+- Quickly copy formatted source credits.
+- Save, import, and export playback configurations.
 
 ## Installation
 
-### Requirements
+### Download Downlink
 
-- Windows
-- Python with Tkinter
-- VLC Media Player
-- Microsoft Edge WebView2 Runtime
-- FFmpeg for streams requiring a relay
+1. Download the latest version from the **Releases** section of this repository.
+2. If the release is provided as a ZIP archive, extract its contents into a folder of your choice.
+3. Launch `Downlink.exe`.
 
-The VLC installation should match your Python architecture.
+Downlink is distributed as a standalone Windows application. **Installing Python is not required.**
 
-### Running from Source
+Keep any accompanying files and folders together with the executable.
 
-Clone or download the repository and open a terminal in the Downlink directory.
+### System Requirements
 
-Install the Python dependencies:
-
-```bash
-python -m pip install customtkinter python-vlc pywebview yt-dlp Pillow
-```
-
-Launch Downlink:
-
-```bash
-python Main.py
-```
-
-### FFmpeg Setup
-
-FFmpeg is used to improve compatibility with certain HLS streams, including X broadcasts.
-
-Downlink searches for FFmpeg in the following locations:
-
-- The application directory.
-- The `extra/` directory.
-- The `bin/` directory.
-- The system PATH.
-
-A custom executable location can also be configured using an environment variable:
-
-```cmd
-setx DOWNLINK_FFMPEG "C:\Path\To\ffmpeg.exe"
-```
-
-Restart Downlink and its launching terminal after changing the environment variable.
+- Windows 10 or Windows 11.
+- Microsoft Edge WebView2 Runtime.
+- VLC Media Player or the required LibVLC runtime.
+- FFmpeg for certain streaming sources, if not included with your release.
+- An active internet connection.
 
 ## Getting Started
 
+### Adding Feeds
+
 1. Launch Downlink.
-2. Select **+ Feed** to add a streaming source.
-3. Enter a name and URL for the feed.
-4. Select **+ Playback** to create a playback output.
-5. Drag the desired feeds into the output's available slots.
-6. Select **Open** to launch the playback window.
-7. Hover over a feed to access its playback and capture controls.
+2. Select **+ Feed**.
+3. Enter a name and stream URL.
+4. Optionally configure a custom source credit link.
+5. Save the feed to your library.
 
-Multiple playback outputs can be opened simultaneously.
+### Creating a Playback
 
-## Feed Controls
+1. Select **+ Playback**.
+2. Configure the desired playback layout.
+3. Drag feeds from your library into the available slots.
+4. Select **Open** to launch the playback window.
 
-| Control | Function |
+Multiple playback windows can be opened simultaneously, allowing you to organize feeds across multiple monitors.
+
+Your feed library and playback configurations are automatically saved between sessions.
+
+## Supported Sources
+
+| Source | Supported |
+| --- | :---: |
+| YouTube livestreams | Yes |
+| YouTube videos | Yes |
+| X livestreams | Yes |
+| X broadcast replays | Yes |
+| HLS streams | Yes |
+| Direct media URLs | Yes |
+| RTSP streams | Yes |
+
+Playback availability depends on the source, stream permissions, and supported media formats.
+
+## Playback Controls
+
+Hover over a feed to reveal its playback controls.
+
+| Control | Description |
 | --- | --- |
-| Link | Copy the formatted source credit |
-| Play / Pause | Control playback |
-| Mute / Unmute | Control feed audio |
+| Link | Copy a formatted source credit |
+| Play / Pause | Pause or resume playback |
+| Mute / Unmute | Toggle feed audio |
 | Volume | Adjust individual feed volume |
-| Timeline | Seek through supported videos and livestreams |
+| Timeline | Seek through supported videos and streams |
 | -10s / +10s | Skip backward or forward |
 | Go Live / Rejoin | Reload a YouTube feed at its default playback position |
 | Refresh | Reconnect an individual feed |
-| Full / Grid | Toggle feed fullscreen |
-| Quick | Export a quick animated WebP |
+| Full / Grid | Toggle individual feed fullscreen |
+| Quick | Quickly export an animated WebP |
 | WebP | Configure and export an animated WebP |
+
+Downlink's custom playback controls can be enabled or disabled in **Settings**.
+
+## Animated WebP Capture
+
+Downlink maintains a rolling capture history for visible feeds, allowing you to capture moments after they happen without starting a recording in advance.
+
+### Quick Capture
+
+Select **Quick** to export up to 30 seconds of available footage.
+
+### Custom Capture
+
+Select **WebP** to configure:
+
+- Capture duration.
+- Output resolution.
+- Playback speed.
+- Image quality.
+
+Up to 60 seconds of available video history can be exported.
+
+Animated WebP files are saved to your **Downloads** folder by default.
+
+WebP capture records displayed video and does not include audio. Keep the desired feed visible and unobstructed while capturing.
+
+## Source Credits
+
+Downlink includes an integrated source credit system.
+
+Selecting **Link** on a feed copies a formatted credit to your clipboard:
+
+```text
+[ Credit: [Source Name](https://example.com) ]
+```
+
+A custom credit URL can be configured independently of the stream URL.
+
+This allows footage and screenshots to be credited to the original provider rather than a temporary playback URL.
 
 ## YouTube Live Monitoring
 
-Downlink monitors YouTube playback progress to detect buffering, stalls, and accumulated playback delay.
+Downlink monitors playback progress to detect buffering, stalled playback, and accumulated stream delay.
 
-Verified broadcast status can optionally be enabled using the YouTube Data API v3.
+| Status | Description |
+| --- | --- |
+| LIVE EDGE | Estimated to be near the available live edge |
+| LIVE | Confirmed active broadcast |
+| BEHIND | Estimated playback delay |
+| BUFFERING | Waiting for video data |
+| STALLED | Playback is no longer advancing |
+| PAUSED | Playback is paused |
+| PLAYING | Playback is progressing normally |
+| REPLAY | A previously live broadcast has ended |
 
-To configure an API key:
+Verified live broadcast detection can optionally be enabled using a YouTube Data API v3 key.
 
-```cmd
-setx DOWNLINK_YOUTUBE_API_KEY "YOUR_API_KEY"
+Live delay measurements are estimates, and seeking through livestreams depends on the broadcaster's DVR configuration.
+
+## Settings
+
+Downlink includes configurable playback preferences accessible through the **Settings** button.
+
+Settings are saved automatically and retained between sessions.
+
+Changes to the playback control interface take effect when opening or reopening a playback window.
+
+## Troubleshooting
+
+### A feed has stopped playing
+
+Hover over the affected feed and select **Refresh**.
+
+This reconnects the individual feed without interrupting your other streams.
+
+### YouTube playback is unavailable
+
+Ensure that the Microsoft Edge WebView2 Runtime is installed.
+
+### X streams or other non-YouTube sources do not play
+
+Ensure VLC and FFmpeg are available to Downlink.
+
+### A WebP capture is empty or incomplete
+
+Ensure the feed is visible and unobstructed, and allow several seconds of footage to accumulate before attempting another capture.
+
+### Additional assistance
+
+Application logs can be found at:
+
+```text
+Documents/Downlink/downlink_log.log
 ```
 
-Restart Downlink after setting the environment variable.
+When reporting an issue, please include the application version, a description of the problem, and any relevant log messages.
 
-An API key is not required for normal YouTube playback.
-
-Live latency measurements are estimates. Seeking through active livestreams requires DVR support from the broadcaster.
-
-## WebP Capture
-
-Downlink maintains a rolling capture history of visible video feeds, allowing users to export footage without starting a recording in advance.
-
-Export options include:
-
-- Duration of up to 60 seconds, depending on available history.
-- Normal or accelerated playback speed.
-- Configurable output resolution.
-- Adjustable image quality.
-
-Animated WebP files are saved to the user's Downloads directory by default.
-
-WebP capture records the displayed video and does not include audio. Keep the desired feed visible and unobstructed while capturing.
+Do not share authentication cookies, API keys, or private stream URLs.
 
 ## Application Data
 
-Downlink stores user-specific application data in:
+Downlink stores user-specific data in:
 
 ```text
 Documents/Downlink/
 ```
 
-This includes:
+This directory contains your saved feeds, playback configurations, settings, browser profiles, and logs.
 
-- Feed and playback configurations.
-- Playback preferences.
-- YouTube session information.
-- Browser profiles.
-- Debug logs.
+Keeping this directory when updating Downlink allows your existing configurations to be retained.
 
-Application data is stored separately from the source code so that updating the application does not normally overwrite the user's configurations.
+## Development
 
-## Project Structure
+Downlink is written in Python and uses CustomTkinter for its desktop interface.
+
+### Technologies
+
+- Python
+- CustomTkinter
+- LibVLC
+- pywebview
+- Microsoft Edge WebView2
+- YouTube IFrame Player API
+- yt-dlp
+- FFmpeg
+- Pillow
+- PyInstaller
+
+### Running from Source
+
+For development purposes, install the required Python dependencies:
+
+```bash
+python -m pip install customtkinter python-vlc pywebview yt-dlp Pillow
+```
+
+Run the application:
+
+```bash
+python Main.py
+```
+
+### Project Structure
 
 ```text
 Downlink/
@@ -201,57 +254,14 @@ Downlink/
 └── README.md
 ```
 
-| Module | Responsibility |
-| --- | --- |
-| `Main.py` | Main interface, feed management, and playback layouts |
-| `app_support.py` | Application paths, initialization, and logging |
-| `streaming.py` | Source identification and stream resolution |
-| `stream_relay.py` | FFmpeg stream relay and compatibility handling |
-| `vlc_player.py` | Native VLC playback and reconnection |
-| `youtube_player.py` | Embedded YouTube playback |
-| `youtube_live.py` | Live status and playback delay monitoring |
-| `youtube_seek.py` | YouTube timeline and seeking |
-| `playback_controls.py` | Shared player controls and credit actions |
-| `playback_settings.py` | Persistent playback preferences |
-| `webp_capture.py` | Rolling frame capture and animated WebP export |
+### Building the Executable
 
-## Building
+Downlink is packaged as a Windows executable using PyInstaller.
 
-Downlink can be packaged as a Windows executable using PyInstaller.
-
-The generated `build/` and `dist/` directories are excluded from version control.
-
-Use the project's existing PyInstaller configuration when building releases, ensuring that the required assets and runtime dependencies are included.
-
-## Technologies
-
-- Python
-- CustomTkinter
-- VLC / LibVLC
-- pywebview
-- Microsoft Edge WebView2
-- YouTube IFrame Player API
-- yt-dlp
-- FFmpeg
-- Pillow
-
-## Troubleshooting
-
-If a stream stops playing, hover over the feed and select **Refresh**.
-
-For persistent playback problems:
-
-- Verify VLC and FFmpeg are installed.
-- Check that the source stream is accessible.
-- Ensure WebView2 is installed for YouTube playback.
-- Update yt-dlp if stream resolution fails.
-- Consult the debug log located at
-  `Documents/Downlink/downlink_log.log`.
-
-Some livestreams may not support pausing, seeking, or replaying.
+Generated build files and compiled distributions are excluded from the source repository.
 
 ## Disclaimer
 
-Downlink is an independent application and is not affiliated with YouTube, Google, X, SpaceX, or any streaming provider.
+Downlink is an independent application and is not affiliated with YouTube, Google, X, SpaceX, or any other streaming provider.
 
 All streamed content remains the property of its respective owners. Users are responsible for complying with applicable platform terms and obtaining any necessary permissions before capturing or redistributing footage.
