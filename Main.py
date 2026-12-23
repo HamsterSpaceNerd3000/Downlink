@@ -10,10 +10,19 @@ import time
 from io import BytesIO
 from urllib.request import urlopen
 
+from platform_support import (
+    initialize_native_platform,
+    set_window_icon,
+)
+
+initialize_native_platform()
+
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
 from updater import UpdateManager
+
+from window_placement import capture_window_placement, restore_window_placement
 
 import customtkinter as ctk
 
@@ -58,13 +67,21 @@ class PlayerWindow(ctk.CTkToplevel):
     def __init__(self, master, title=f"{APP_TITLE} Window"):
         super().__init__(master)
         self.title(title)
-        self.iconbitmap(ICON_FILE)
+        set_window_icon(self, ICON_FILE)
         self.geometry("380x280")
         self.minsize(380, 280)
         self.panes = []
         self._open_generation = 0
         self._identify_popup = None
         self._identify_after_id = None
+        self._last_visible_state = "normal"
+
+        self.bind(
+            "<Configure>",
+            self._remember_visible_state,
+            add="+"
+        )
+
         self._layout_size_count = 1
         self.grid_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.grid_frame.pack(fill="both", expand=True, padx=0, pady=0)
@@ -97,6 +114,42 @@ class PlayerWindow(ctk.CTkToplevel):
             self._fullscreen_browser = None
 
         self._configure_layout(resize=False)
+
+    def _remember_visible_state(self, event):
+        if event.widget is not self:
+            return
+
+        state = self.state()
+
+        if state in ("normal", "zoomed"):
+            self._last_visible_state = state
+
+
+    def _save_window_placement(self):
+        playback = getattr(self, "playback", None)
+
+        # Don't save placement for a deleted playback.
+        if not any(
+            item is playback
+            for item in self.master.playbacks
+        ):
+            return
+
+        placement = capture_window_placement(self)
+
+        if placement is None:
+            return
+
+        playback["window_placement"] = placement
+
+        try:
+            self.master.save_data()
+
+        except OSError as exc:
+            debug_log(
+                f"WINDOW_PLACEMENT_SAVE_FAILED "
+                f"type={type(exc).__name__}"
+            )
 
     def add_stream(
         self,
@@ -322,6 +375,7 @@ class PlayerWindow(ctk.CTkToplevel):
         self._open_generation += 1
         self.hide_feed_identifier()
         self._fullscreen_browser = None
+        self._save_window_placement()
 
         popup = getattr(self, "loading_popup", None)
 
@@ -845,7 +899,7 @@ class MainWindow(ctk.CTk):
         super().__init__()
         self.title(f"{APP_TITLE}")
         self.youtube_signed_in = youtube_signed_in()
-        self.iconbitmap(ICON_FILE)
+        set_window_icon(self, ICON_FILE)
         self.geometry("1180x760")
         self.minsize(900, 600)
 
@@ -863,6 +917,9 @@ class MainWindow(ctk.CTk):
         self._drag_watch_id = None
         self._drag_release_seen_at = None
         self._drag_finishing = False
+        self._drag_preview = None
+        self._drag_preview_after = None
+        self._drag_preview_position = None
         self._build_ui()
         self.render_feeds()
         self.render_playbacks()
@@ -894,6 +951,154 @@ class MainWindow(ctk.CTk):
             self.sign_out_youtube()
         else:
             self.sign_in_youtube()
+
+    def _show_drag_preview(self, x, y):
+        self._drag_preview_position = (x, y)
+
+        if self._drag_preview_after is None:
+            self._drag_preview_after = self.after(
+                16,
+                self._draw_drag_preview
+            )
+
+    def _draw_drag_preview(self):
+        from PIL import Image, ImageTk, ImageOps
+
+        self._drag_preview_after = None
+
+        if (
+            self._drag_feed is None
+            or not self._drag_active
+            or self._drag_preview_position is None
+        ):
+            return
+
+        x, y = self._drag_preview_position
+
+        px = x - self.winfo_rootx()
+        py = y - self.winfo_rooty()
+
+        width = self.winfo_width()
+        height = self.winfo_height()
+
+        if not (0 <= px < width and 0 <= py < height):
+            if self._drag_preview is not None:
+                self._drag_preview.place_forget()
+                self.update_idletasks()
+            return
+
+        preview = self._drag_preview
+
+        if preview is None:
+            preview = tk.Label(
+                self,
+                text=self._drag_feed.get("name") or "Feed",
+                compound="top",
+                bg="#24272d",
+                fg="#ffffff",
+                font=("Segoe UI", 10, "bold"),
+                wraplength=164,
+                justify="center",
+                padx=6,
+                pady=6,
+                bd=0,
+                highlightthickness=2,
+                highlightbackground="#2f8cff",
+                takefocus=False,
+            )
+
+            preview.image_ref = None
+            preview.source_image = None
+
+            self._drag_preview = preview
+
+        thumbnail_url = self._drag_feed.get("thumbnail")
+
+        if not thumbnail_url:
+            url = self._drag_feed.get("url", "")
+
+            if is_youtube_url(url):
+                video_id = youtube_video_id(url)
+                thumbnail_url = (
+                    f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+                )
+
+        cached = self._thumbnail_cache.get(thumbnail_url)
+
+        # Only recreate the image when its source changes.
+        if (
+            preview.image_ref is None
+            or preview.source_image is not cached
+        ):
+            if cached is not None:
+                image = ImageOps.pad(
+                    cached,
+                    (164, 92),
+                    method=Image.Resampling.LANCZOS,
+                    color="#15171a"
+                )
+
+            else:
+                image = Image.new(
+                    "RGB",
+                    (164, 92),
+                    "#15171a"
+                )
+
+            preview.image_ref = ImageTk.PhotoImage(
+                image,
+                master=preview
+            )
+
+            preview.source_image = cached
+            preview.configure(image=preview.image_ref)
+
+        gap = 16
+
+        left = px + gap + preview.winfo_reqwidth() > width
+        above = py + gap + preview.winfo_reqheight() > height
+
+        anchor = (
+            "sw" if above and not left else
+            "se" if above and left else
+            "ne" if left else
+            "nw"
+        )
+
+        was_placed = bool(preview.place_info())
+
+        preview.place(
+            x=px - gap if left else px + gap,
+            y=py - gap if above else py + gap,
+            anchor=anchor,
+        )
+
+        if not was_placed:
+            preview.lift()
+
+        # Force pending geometry and background painting to finish.
+        self.update_idletasks()
+
+    def _hide_drag_preview(self):
+        if self._drag_preview_after is not None:
+            try:
+                self.after_cancel(self._drag_preview_after)
+            except tk.TclError:
+                pass
+
+            self._drag_preview_after = None
+
+        self._drag_preview_position = None
+
+        preview = self._drag_preview
+        self._drag_preview = None
+
+        if preview is not None:
+            try:
+                preview.destroy()
+                self.update_idletasks()
+            except tk.TclError:
+                pass
 
     def sign_in_youtube(self):
         self.youtube_account_button.configure(
@@ -1246,53 +1451,134 @@ class MainWindow(ctk.CTk):
             OutputTile(self.output_area, playback, self).pack(fill="x", padx=8, pady=9)
 
     def load_thumbnail(self, widget, feed, size):
+        source_url = feed.get("url", "")
         thumbnail_url = feed.get("thumbnail")
-        if not thumbnail_url and is_youtube_url(feed.get("url", "")):
-            video_id = youtube_video_id(feed["url"])
-            thumbnail_url = f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+
+        if not thumbnail_url and is_youtube_url(source_url):
+            video_id = youtube_video_id(source_url)
+
+            thumbnail_url = (
+                f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+            )
+
         if not thumbnail_url:
-            widget.configure(text="LIVE", text_color="#666d78")
+            widget.configure(
+                text="LIVE",
+                text_color="#666d78"
+            )
             return
 
         cached_image = self._thumbnail_cache.get(thumbnail_url)
+
         if cached_image is not None:
-            self.set_thumbnail(widget, cached_image)
+            self.set_thumbnail(widget, cached_image, size)
             return
 
         def fetch():
             try:
                 from PIL import Image
-                image_data = None
+
                 loaded_url = thumbnail_url
-                for candidate_url in (
+
+                candidates = dict.fromkeys((
                     thumbnail_url,
-                    thumbnail_url.replace("/maxresdefault.jpg", "/hqdefault.jpg"),
-                ):
+                    thumbnail_url.replace(
+                        "/maxresdefault.jpg",
+                        "/hqdefault.jpg"
+                    ),
+                ))
+
+                for candidate_url in candidates:
                     try:
-                        image_data = urlopen(candidate_url, timeout=8).read()
+                        with urlopen(
+                            candidate_url,
+                            timeout=8
+                        ) as response:
+                            data = response.read()
+
+                        image = Image.open(
+                            BytesIO(data)
+                        ).convert("RGB")
+
                         loaded_url = candidate_url
                         break
+
                     except Exception:
                         continue
-                if image_data is None:
-                    raise OSError("thumbnail unavailable")
-                image = Image.open(BytesIO(image_data)).convert("RGB")
-                image.thumbnail(size)
-                self._thumbnail_cache[thumbnail_url] = image
-                if not feed.get("thumbnail") and is_youtube_url(feed.get("url", "")):
-                    feed["thumbnail"] = loaded_url
-                    self.after(0, self.save_data)
-                self.after(0, lambda: self.set_thumbnail(widget, image))
+
+                else:
+                    raise OSError("Thumbnail unavailable")
+
+                # Cache the larger image instead of permanently
+                # shrinking it to the sidebar thumbnail size.
+                image.thumbnail((480, 270))
+
+                def apply():
+                    self._thumbnail_cache[thumbnail_url] = image
+                    self._thumbnail_cache[loaded_url] = image
+
+                    if (
+                        feed.get("url", "") == source_url
+                        and not feed.get("thumbnail")
+                        and is_youtube_url(source_url)
+                    ):
+                        feed["thumbnail"] = loaded_url
+                        self.save_data()
+
+                    self.set_thumbnail(
+                        widget,
+                        image,
+                        size
+                    )
+
+                self.after(0, apply)
+
             except Exception:
-                self.after(0, lambda: widget.configure(text="LIVE", text_color="#666d78"))
+                def fallback():
+                    try:
+                        if widget.winfo_exists():
+                            widget.configure(
+                                text="LIVE",
+                                text_color="#666d78"
+                            )
+                    except tk.TclError:
+                        pass
 
-        threading.Thread(target=fetch, daemon=True).start()
+                try:
+                    self.after(0, fallback)
+                except (tk.TclError, RuntimeError):
+                    pass
 
-    def set_thumbnail(self, widget, image):
-        if widget.winfo_exists():
-            ref = ctk.CTkImage(light_image=image, dark_image=image, size=image.size)
+        threading.Thread(
+            target=fetch,
+            daemon=True
+        ).start()
+
+    def set_thumbnail(self, widget, image, size=None):
+        try:
+            if not widget.winfo_exists():
+                return
+
+            display_image = image.copy()
+
+            if size is not None:
+                display_image.thumbnail(size)
+
+            ref = ctk.CTkImage(
+                light_image=display_image,
+                dark_image=display_image,
+                size=display_image.size
+            )
+
             widget.image_ref = ref
-            widget.configure(image=ref, text="")
+
+            widget.configure(
+                image=ref,
+                text=""
+            )
+
+        except tk.TclError:
+            pass
 
     def add_feed(self):
         ThemedForm(
@@ -1589,18 +1875,22 @@ class MainWindow(ctk.CTk):
             self._cancel_feed_drag()
 
     def update_feed_drag(self, x, y):
-        if self._drag_feed is None or self._drag_feed_start is None or self._drag_finishing:
+        if (
+            self._drag_feed is None
+            or self._drag_feed_start is None
+            or self._drag_finishing
+        ):
             return
 
         sx, sy = self._drag_feed_start
+
         if not self._drag_active:
             if abs(x - sx) + abs(y - sy) < 10:
                 return
-            self._drag_active = True
-            self._drag_indicator.configure(
-                text=f"Dragging: {self._drag_feed.get('name', 'Feed')}"
-            )
 
+            self._drag_active = True
+
+        self._show_drag_preview(x, y)
         self._update_drop_target(x, y)
 
     def end_feed_drag(self, x, y):
@@ -1617,6 +1907,7 @@ class MainWindow(ctk.CTk):
             self._cancel_feed_drag()
 
     def _cancel_feed_drag(self):
+        self._hide_drag_preview()
         watch_id = self._drag_watch_id
         self._drag_watch_id = None
         self._drag_release_seen_at = None
@@ -1737,25 +2028,54 @@ class MainWindow(ctk.CTk):
 
     def open_playback(self, playback):
         key = id(playback)
+
         window = self.windows.get(key)
 
+        # Existing playback: bring it forward without resetting it.
         if window is not None and window.winfo_exists():
             self.refresh_open_playback(playback)
             self.show_playback_window(window)
             return
 
-        window = PlayerWindow(self, title=playback["name"])
+        # Create a new playback window.
+        window = PlayerWindow(
+            self,
+            title=playback["name"]
+        )
+
+        window.withdraw()
+
+        window.playback = playback
+
         self.windows[key] = window
+
         window.playback_id = key
         window.loading_popup = None
+
         window._slot_specs = []
         window._slot_tokens = {}
         window._slot_results = queue.Queue()
         window._sync_title = None
 
         self.refresh_open_playback(playback)
-        window.resize_for_count(max(1, len(playback.get("feeds", []))))
+
+        # Default size for playbacks without saved placement.
+        window.resize_for_count(
+            max(1, len(playback.get("feeds", [])))
+        )
+
         self.show_playback_window(window)
+
+        # Restore the previously saved window placement.
+        saved_placement = playback.get("window_placement")
+
+        if saved_placement:
+            if not restore_window_placement(
+                window,
+                saved_placement
+            ):
+                debug_log("WINDOW_PLACEMENT_RESTORE_FAILED")
+
         self._poll_slot_results(window)
 
     def _remove_slot_pane(self, window, index):
@@ -2130,5 +2450,9 @@ class ThemedForm(ctk.CTkToplevel):
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+
+    if platform.system() == "Linux":
+        multiprocessing.set_start_method("spawn")
+
     app = MainWindow()
     app.mainloop()

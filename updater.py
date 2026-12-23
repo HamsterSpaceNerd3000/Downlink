@@ -28,6 +28,11 @@ from app_support import (
     debug_log,
 )
 
+from update_notes import (
+    save_pending_update_notes,
+    show_pending_update_notes,
+)
+
 
 REPOSITORY = "HamsterSpaceNerd3000/Downlink"
 
@@ -51,11 +56,11 @@ ALLOWED_HOSTS = {
 
 @dataclass(frozen=True)
 class Release:
-
     version: str
     url: str
     size: int
     sha256: str
+    notes: str = ""
 
 
 def version_tuple(version):
@@ -205,11 +210,14 @@ def parse_release(data):
             "Invalid installer size."
         )
 
+    notes = data.get("body")
+
     return Release(
-        version=tag,
-        url=expected_url,
-        size=size,
-        sha256=digest.split(":", 1)[1].lower(),
+        tag,
+        expected_url,
+        size,
+        digest.split(":", 1)[1].lower(),
+        notes if isinstance(notes, str) else "",
     )
 
 
@@ -501,6 +509,17 @@ def launch_installer(path, release):
             "the packaged Windows application."
         )
 
+    try:
+        save_pending_update_notes(
+            release.version,
+            release.notes,
+        )
+
+    except OSError as exc:
+        debug_log(
+            f"UPDATE_NOTES_SAVE_FAILED {exc}"
+        )
+
     log = (
         Path(APP_DATA_DIR)
         / "downlink-update.log"
@@ -606,6 +625,9 @@ class UpdateManager:
     def check(self, manual=False):
 
         if self.closed or self.busy:
+            return
+
+        if show_pending_update_notes(self.app):
             return
 
         # Do not install updates over a development checkout.

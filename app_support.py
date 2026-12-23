@@ -6,7 +6,7 @@ import shutil
 import threading
 import time
 
-APP_VERSION = "0.6.2"
+APP_VERSION = "0.7.1"
 APP_TITLE = f"Downlink v{APP_VERSION}"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DATA_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Downlink")

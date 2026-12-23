@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 import customtkinter as ctk
 import vlc
 
+from platform_support import attach_vlc_video
+
 from app_support import debug_log
 from streaming import resolve_stream
 from stream_relay import StreamRelay, is_replay_url, needs_relay
@@ -40,14 +42,31 @@ _VLC_INSTANCE = None
 
 
 def get_vlc_instance():
-    """One shared, lazily initialized instance; each pane owns its media player."""
+    """One shared VLC instance across playback panes."""
+
     global _VLC_INSTANCE
+
     if _VLC_INSTANCE is None:
-        options = [arg for arg in VLC_ARGS if not arg.startswith("--vout=") or platform.system() == "Windows"]
+
+        options = [
+            arg
+            for arg in VLC_ARGS
+            if platform.system() == "Windows"
+            or (
+                not arg.startswith("--vout=")
+                and arg != "--no-xlib"
+            )
+        ]
+
         _VLC_INSTANCE = vlc.Instance(options)
+
         if not _VLC_INSTANCE:
             _VLC_INSTANCE = None
-            raise RuntimeError("Failed to initialize libVLC.")
+
+            raise RuntimeError(
+                "Failed to initialize libVLC."
+            )
+
     return _VLC_INSTANCE
 
 
@@ -311,13 +330,10 @@ class StreamPane(ctk.CTkFrame):
             if not self.player:
                 raise RuntimeError("Could not create VLC media player.")
             self._show_video()
-            handle = self.video_frame.winfo_id()
-            if platform.system() == "Windows":
-                self.player.set_hwnd(handle)
-            elif platform.system() == "Darwin":
-                self.player.set_nsobject(handle)
-            else:
-                self.player.set_xwindow(handle)
+            attach_vlc_video(
+                self.player,
+                self.video_frame,
+            )
             self._set_media(self.current_stream_url, self.headers)
             self._play()
         except Exception as exc:

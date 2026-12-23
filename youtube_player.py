@@ -14,7 +14,14 @@ import tempfile
 
 import tkinter as tk
 import customtkinter as ctk
+from waitress import profile
 import webview
+
+from platform_support import (
+    initialize_native_platform,
+    embed_gtk_webview,
+    resize_x11_window,
+)
 
 from app_support import (
     APP_TITLE,
@@ -1055,6 +1062,7 @@ function captureLayout() {{
 let bridgeStarted = false;
 let bridgeBusy = false;
 let bridgeTimer = null;
+let nextControlUpdate = 0;
 
 
 async function pollBridge() {{
@@ -1081,11 +1089,18 @@ async function pollBridge() {{
             setFeedback(...item);
         }}
 
-        for (const cell of cells) {{
+        const now = performance.now();
 
-            updateButtons(
-                Number(cell.dataset.feed)
-            );
+        if (now >= nextControlUpdate) {{
+
+            nextControlUpdate = now + 1000;
+
+            for (const cell of cells) {{
+
+                updateButtons(
+                    Number(cell.dataset.feed)
+                );
+            }}
         }}
 
     }} catch (_) {{
@@ -1254,9 +1269,12 @@ def run_youtube_webview(
     profile=None,
     custom_controls=True,
     updates=None,
+    native_parent=None,
 ):
 
     """Run an isolated WebView for each playback output."""
+
+    initialize_native_platform()
 
     monitor = LiveStatusMonitor(
         feeds if custom_controls else []
@@ -1354,27 +1372,54 @@ def run_youtube_webview(
             else None
         )
 
-        webview.create_window(
-
+        window = webview.create_window(
             title,
-
             origin + "/",
-
             width=960,
-
             height=600,
-
-            hidden=True,
-
+            hidden=native_parent is None,
+            frameless=native_parent is not None,
             js_api=bridge,
         )
 
+        if native_parent is not None:
+
+            def prepare_native_window():
+                try:
+                    xid = embed_gtk_webview(
+                        window,
+                        native_parent,
+                    )
+
+                    requests.put(
+                        ("native_window", xid)
+                    )
+
+                except Exception as exc:
+                    requests.put(
+                        ("native_error", str(exc))
+                    )
+
+            window.events.before_show += prepare_native_window
+
+        import platform
+        def get_webview_backend():
+
+            system = platform.system()
+
+            if system == "Windows":
+                return "edgechromium"
+
+            if system == "Linux":
+                return "gtk"
+
+            raise RuntimeError(
+                f"Unsupported operating system: {system}"
+        )
+
         webview.start(
-
-            gui="edgechromium",
-
+            gui=get_webview_backend(),
             private_mode=False,
-
             storage_path=profile or YOUTUBE_PROFILE_DIR,
         )
 
@@ -1694,31 +1739,26 @@ class YouTubeBrowser(ctk.CTkFrame):
             f"count={len(self.feeds)}"
         )
 
+        native_parent = (
+            int(self.video_frame.winfo_id())
+            if platform.system() == "Linux"
+            else None
+        )
+
         self.process = multiprocessing.Process(
-
             target=run_youtube_webview,
-
             args=(
-
                 list(self.feeds.values()),
-
                 slot_count,
-
                 self.browser_title,
-
                 title,
-
                 self._requests,
-
                 self._feedback,
-
                 self._profile.name,
-
                 custom_controls,
                 self._updates,
-
+                native_parent,
             ),
-
             daemon=True,
         )
 
@@ -1885,7 +1925,27 @@ class YouTubeBrowser(ctk.CTkFrame):
 
                     break
 
-                if message[0] == "layout" and message[3] == self._revision:
+                if message[0] == "native_window":
+
+                    self._hwnd = int(message[1])
+
+                    self._resize(self._hwnd)
+
+                    self.video_frame.bind(
+                        "<Configure>",
+                        lambda _event: self._resize(self._hwnd),
+                        add="+",
+                    )
+
+                    debug_log(
+                        f"YOUTUBE_BROWSER_ATTACHED xid={self._hwnd}"
+                    )
+
+                elif message[0] == "native_error":
+
+                    self._show_native_error(message[1])
+
+                elif message[0] == "layout" and message[3] == self._revision:
 
                     fullscreen = (
                         bool(message[2])
@@ -1971,13 +2031,10 @@ class YouTubeBrowser(ctk.CTkFrame):
                 self._set_parent_fullscreen(False)
 
             visible = (
-
-                self._hwnd
-
+                ENABLED
+                and self._hwnd
                 and self.process.is_alive()
-
                 and self.video_frame.winfo_ismapped()
-
                 and time.monotonic() - self._layout_at < 0.8
             )
 
@@ -2020,6 +2077,28 @@ class YouTubeBrowser(ctk.CTkFrame):
                     self._poll_browser,
                 )
 
+
+    def _show_native_error(self, message):
+
+        debug_log(
+            f"YOUTUBE_NATIVE_ERROR {message}"
+        )
+
+        if self.process.is_alive():
+            self.process.terminate()
+
+        self._hwnd = None
+
+        tk.Label(
+            self.video_frame,
+            text=f"YouTube browser error: {message}",
+            bg="black",
+            fg="white",
+            wraplength=450,
+        ).pack(
+            fill="both",
+            expand=True,
+        )
 
     def _attach(self, attempts=0):
 
@@ -2151,6 +2230,28 @@ class YouTubeBrowser(ctk.CTkFrame):
 
 
     def _resize(self, hwnd):
+
+        if platform.system() == "Linux":
+
+            if self._closed or not hwnd:
+                return
+
+            success = resize_x11_window(
+                hwnd,
+                self.video_frame.winfo_id(),
+                self.video_frame.winfo_width(),
+                self.video_frame.winfo_height(),
+            )
+
+            if not success:
+                if self.process.is_alive():
+                    self._show_native_error(
+                        "Could not resize embedded X11 window."
+                    )
+
+            self._layout_at = 0.0
+
+            return
 
         if (
             not self._closed
