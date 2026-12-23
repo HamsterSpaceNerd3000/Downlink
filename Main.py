@@ -42,6 +42,14 @@ from playback_settings import (
     save_playback_settings,
 )
 
+from startup import (
+    startup_supported,
+    startup_enabled,
+    set_startup_enabled,
+    save_playback_session,
+    schedule_playback_restore,
+)
+
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
@@ -400,6 +408,8 @@ class PlayerWindow(ctk.CTkToplevel):
 
         if self.master.active_window is self:
             self.master.active_window = None
+
+        save_playback_session(self.master)
 
         self.destroy()
 
@@ -946,6 +956,8 @@ class MainWindow(ctk.CTk):
         self.bind("<Escape>", self._on_drag_escape, add="+")
         self.bind("<Unmap>", self._on_hub_unmap, add="+")
 
+        schedule_playback_restore(self)
+
     def toggle_youtube_account(self):
         if self.youtube_signed_in:
             self.sign_out_youtube()
@@ -1296,6 +1308,7 @@ class MainWindow(ctk.CTk):
     def save_data(self):
         with open(FEEDS_FILE, "w", encoding="utf-8") as file:
             json.dump({"feeds": self.feeds, "playbacks": self.playbacks}, file, indent=2)
+        save_playback_session(self)
 
     def open_settings(self):
         existing = self._settings_window
@@ -1349,14 +1362,100 @@ class MainWindow(ctk.CTk):
             pady=(8, 12),
         )
 
+        startup_available = startup_supported()
+
+        try:
+            start_enabled = startup_enabled()
+
+        except OSError:
+            start_enabled = False
+            startup_available = False
+
+
+        startup_value = tk.BooleanVar(
+            master=window,
+            value=start_enabled,
+        )
+
+        restore_value = tk.BooleanVar(
+            master=window,
+            value=self.playback_settings.get(
+                "restore_playbacks",
+                False,
+            ),
+        )
+
+
+        ctk.CTkLabel(
+            window,
+            text="Startup",
+            font=ctk.CTkFont(
+                size=19,
+                weight="bold",
+            ),
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=(12, 10),
+        )
+
+
+        ctk.CTkSwitch(
+            window,
+            text="Launch Downlink on Windows startup",
+            variable=startup_value,
+            state=(
+                "normal"
+                if startup_available
+                else "disabled"
+            ),
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=(0, 8),
+        )
+
+
+        ctk.CTkSwitch(
+            window,
+            text="Restore previous playback windows",
+            variable=restore_value,
+        ).pack(
+            anchor="w",
+            padx=20,
+        )
+
+
+        ctk.CTkLabel(
+            window,
+            text=(
+                "Startup is available in the packaged Windows "
+                "executable. Previous playbacks are restored "
+                "when Downlink opens."
+            ),
+            text_color="#a9aeb5",
+            wraplength=380,
+            justify="left",
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=(8, 12),
+        )
+
         def save():
             settings = {
                 **self.playback_settings,
                 "custom_controls": bool(value.get()),
+                "restore_playbacks": bool(restore_value.get()),
             }
 
             try:
+                if startup_available:
+                    set_startup_enabled(
+                        bool(startup_value.get())
+                    )
                 save_playback_settings(settings)
+
 
             except OSError as exc:
                 messagebox.showerror(
@@ -1367,6 +1466,8 @@ class MainWindow(ctk.CTk):
                 return
 
             self.playback_settings = settings
+
+            save_playback_session(self)
 
             self.status.configure(
                 text="Playback settings saved."
@@ -2011,6 +2112,9 @@ class MainWindow(ctk.CTk):
 
     def _on_app_close(self):
 
+        save_playback_session(self)
+        self._closing_app = True
+
         self.updater.close()
 
         self._cancel_feed_drag()
@@ -2077,6 +2181,7 @@ class MainWindow(ctk.CTk):
                 debug_log("WINDOW_PLACEMENT_RESTORE_FAILED")
 
         self._poll_slot_results(window)
+        save_playback_session(self)
 
     def _remove_slot_pane(self, window, index):
         for pane in list(window.panes):

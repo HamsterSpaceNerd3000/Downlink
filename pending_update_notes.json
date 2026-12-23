@@ -1,5 +1,0 @@
-{
-    "version": "0.7.0",
-    "previous_version": "0.6.0",
-    "notes": "New Features\n\n- Added Linux support.\n- Added automatic release notes.\n\nImprovements\n\n- Reduced YouTube control polling."
-}

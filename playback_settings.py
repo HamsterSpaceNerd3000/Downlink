@@ -7,6 +7,7 @@ SETTINGS_FILE = Path(APP_DATA_DIR) / "playback_settings.json"
 
 DEFAULT_SETTINGS = {
     "custom_controls": True,
+    "restore_playbacks": False,
 }
 
 
