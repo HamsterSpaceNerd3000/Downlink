@@ -1,5 +1,9 @@
 # Downlink
 
+[![Latest Release](https://img.shields.io/github/v/release/HamsterSpaceNerd3000/Downlink?label=Latest%20Version&color=2ea44f&logo=github)](https://github.com/HamsterSpaceNerd3000/Downlink/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078D4)](https://github.com/HamsterSpaceNerd3000/Downlink/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/HamsterSpaceNerd3000/Downlink/total?color=blue)](https://github.com/HamsterSpaceNerd3000/Downlink/releases)
+
 **All your live feeds. One place.**
 
 Downlink is a Windows desktop multistream monitoring application designed for watching, organizing, and capturing multiple live feeds simultaneously.
@@ -24,9 +28,12 @@ Originally designed for spaceflight and launch coverage, Downlink brings streams
 
 ### Download Downlink
 
-1. Download the latest version from the **Releases** section of this repository.
-2. Download the installer for your desired version.
-3. Launch `Downlink Installer.exe`.
+[Download the latest version](https://github.com/HamsterSpaceNerd3000/Downlink/releases/latest/download/DownlinkSetup.exe)
+
+Run the installer and follow the installation instructions.
+
+Downlink automatically checks for updates on startup and
+notifies you when a new version is available.
 
 Downlink is distributed as a standalone Windows application. **Installing Python is not required.**
 
@@ -261,6 +268,6 @@ Generated build files and compiled distributions are excluded from the source re
 
 ## Disclaimer
 
-Downlink is an independent application and is not affiliated with YouTube, Google, X, SpaceX, or any other streaming provider.
+Downlink is an independent application and is not affiliated with YouTube, Google, X, VLC, or any other streaming provider.
 
 All streamed content remains the property of its respective owners. Users are responsible for complying with applicable platform terms and obtaining any necessary permissions before capturing or redistributing footage.
