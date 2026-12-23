@@ -1322,7 +1322,7 @@ class MainWindow(ctk.CTk):
         self._settings_window = window
 
         window.title("Downlink Settings")
-        window.geometry("420x245")
+        window.geometry("420x375")
         window.resizable(False, False)
         window.transient(self)
 
