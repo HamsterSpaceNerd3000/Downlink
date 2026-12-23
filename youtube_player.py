@@ -29,6 +29,7 @@ from youtube_seek import YOUTUBE_SEEK_JS
 
 from playback_controls import (
     FeedActions,
+    credit_text,
     toolbar_css,
     toolbar_tools,
     transport_html,
@@ -99,6 +100,7 @@ def _youtube_page(
     playback_title,
     origin="",
     custom_controls=True,
+    cells_only=False,
 ):
 
     if slot_count <= 1:
@@ -119,8 +121,8 @@ def _youtube_page(
 
 
     feed_by_slot = {
-        feed["slot_index"]: (index, feed)
-        for index, feed in enumerate(feeds)
+        feed["slot_index"]: (feed["slot_index"], feed)
+        for feed in feeds
     }
 
     cells = []
@@ -205,6 +207,9 @@ def _youtube_page(
             '</div>'
         )
 
+
+    if cells_only:
+        return cells, columns, rows
 
     return f"""<!doctype html>
 
@@ -448,11 +453,10 @@ function applyVolume(index, value) {{
 }}
 
 
-window.onYouTubeIframeAPIReady = function() {{
-
-    for (const cell of cells) {{
+function startPlayer(cell) {{
 
         const i = Number(cell.dataset.feed);
+        if (players.has(i)) return;
 
         try {{
 
@@ -474,6 +478,7 @@ window.onYouTubeIframeAPIReady = function() {{
 
                         onReady: () => {{
 
+                            if (players.get(i) !== entry) return;
                             entry.ready = true;
 
                             button(
@@ -501,16 +506,19 @@ window.onYouTubeIframeAPIReady = function() {{
                             updateButtons(i);
                         }},
 
-                        onStateChange: () =>
-                            updateButtons(i)
+                        onStateChange: () => {{
+                            if (players.get(i) === entry) updateButtons(i);
+                        }}
                     }}
                 }}
             );
 
-        }} catch (_) {{}}
-    }}
-}};
+        }} catch (_) {{ players.delete(i); }}
+}}
 
+window.onYouTubeIframeAPIReady = function() {{
+    for (const cell of cells) startPlayer(cell);
+}};
 
 const apiScript =
     document.createElement('script');
@@ -521,7 +529,7 @@ apiScript.src =
 document.head.appendChild(apiScript);
 
 
-for (const cell of cells) {{
+function bindControls(cell) {{
 
     const index = Number(cell.dataset.feed);
 
@@ -668,7 +676,8 @@ for (const cell of cells) {{
 
                         await window.pywebview.api.command(
                             index,
-                            action
+                            action,
+                            layoutRevision
                         );
 
                     }} catch (_) {{
@@ -689,6 +698,8 @@ for (const cell of cells) {{
     );
 }}
 
+
+for (const cell of cells) bindControls(cell);
 
 function refreshFeed(index) {{
 
@@ -823,9 +834,10 @@ function isFullscreen() {{
 }}
 
 
-for (const cell of cells) {{
+function bindQuiet(cell) {{
 
     const i = Number(cell.dataset.feed);
+    quietUntil.set(i, performance.now() + YT_UI_SETTLE_MS);
 
     const delay = () => quietUntil.set(
         i,
@@ -843,6 +855,100 @@ for (const cell of cells) {{
     );
 }}
 
+
+for (const cell of cells) bindQuiet(cell);
+
+let layoutRevision = 0;
+
+function applyConfiguration(config) {{
+    if (!config || config.revision <= layoutRevision)
+        return;
+
+    const grid = document.querySelector('.video-grid');
+
+    grid.style.gridTemplateColumns =
+        'repeat(' + config.columns + ', minmax(0, 1fr))';
+
+    grid.style.gridTemplateRows =
+        'repeat(' + config.rows + ', minmax(0, 1fr))';
+
+    function removePlayer(cell) {{
+        if (!cell || cell.dataset.feed === undefined)
+            return;
+
+        const i = Number(cell.dataset.feed);
+        const entry = players.get(i);
+
+        players.delete(i);
+        cellsByIndex.delete(i);
+        seekStates.delete(i);
+        liveSamples.delete(i);
+        quietUntil.delete(i);
+
+        for (const [key, timer] of feedbackTimers) {{
+            if (key.startsWith(i + ':')) {{
+                clearTimeout(timer);
+                feedbackTimers.delete(key);
+            }}
+        }}
+
+        try {{
+            entry?.player?.destroy();
+        }} catch (_) {{}}
+    }}
+
+    for (let i = 0; i < config.cells.length; i++) {{
+        const current = grid.children[i];
+        const template = document.createElement('template');
+
+        template.innerHTML = config.cells[i];
+
+        const next = template.content.firstElementChild;
+
+        if (current && current.dataset.videoId === next.dataset.videoId) {{
+            if (current.dataset.feed === undefined)
+                current.querySelector('.placeholder-panel').textContent =
+                    next.querySelector('.placeholder-panel').textContent;
+
+            continue;
+        }}
+
+        removePlayer(current);
+
+        if (current)
+            current.replaceWith(next);
+        else
+            grid.appendChild(next);
+
+        if (next.dataset.feed !== undefined) {{
+            const index = Number(next.dataset.feed);
+
+            cellsByIndex.set(index, next);
+
+            bindSeek(next);
+            bindControls(next);
+            bindQuiet(next);
+
+            if (window.YT?.Player)
+                startPlayer(next);
+        }}
+    }}
+
+    while (grid.children.length > config.cells.length) {{
+        const cell = grid.lastElementChild;
+
+        removePlayer(cell);
+        cell.remove();
+    }}
+
+    cells.splice(
+        0,
+        cells.length,
+        ...grid.querySelectorAll('.cell[data-feed]')
+    );
+
+    layoutRevision = config.revision;
+}}
 
 function captureLayout() {{
 
@@ -962,13 +1068,15 @@ async function pollBridge() {{
 
     try {{
 
-        const feedback =
+        const response =
             await window.pywebview.api.poll(
                 captureLayout(),
-                isFullscreen()
+                isFullscreen(),
+                layoutRevision
             );
 
-        for (const item of feedback || []) {{
+        applyConfiguration(response.config);
+        for (const item of response.feedback || []) {{
 
             setFeedback(...item);
         }}
@@ -1032,70 +1140,108 @@ if (window.pywebview?.api)
 </html>""".encode("utf-8")
 
 
+
 class _BrowserBridge:
-
-    """Communication between the browser process and Tk."""
-
     def __init__(
-        self,
-        requests,
-        feedback,
-        feed_count,
+        self, requests, feedback, slot_count,
+        updates, origin, custom_controls, monitor
     ):
-
         self._requests = requests
         self._feedback = feedback
-        self._count = feed_count
+        self._count = slot_count
+        self._updates = updates
+        self._origin = origin
+        self._custom_controls = custom_controls
+        self._monitor = monitor
 
-    def command(self, index, action):
+        self._config = None
+        self._revision = 0
+        self._lock = threading.Lock()
 
+    def command(self, index, action, revision=0):
         if (
             type(index) is int
             and 0 <= index < self._count
+            and revision == self._revision
             and action in ("link", "quick", "webp")
         ):
-
-            self._requests.put_nowait(
-                ("command", index, action)
-            )
+            self._requests.put_nowait((
+                "command", index, action, revision
+            ))
 
             return True
 
         return False
 
-    def poll(self, layout, fullscreen=False):
+    def poll(self, layout, fullscreen=False, revision=0):
+        with self._lock:
+            latest = None
 
-        if isinstance(layout, list):
+            if self._updates is not None:
+                while True:
+                    try:
+                        latest = self._updates.get_nowait()
+                    except queue.Empty:
+                        break
 
-            try:
+            if latest is not None:
+                self._revision, feeds, self._count, title = latest
 
-                self._requests.put_nowait(
-                    (
+                self._monitor.set_feeds(
+                    feeds if self._custom_controls else []
+                )
+
+                cells, columns, rows = _youtube_page(
+                    feeds,
+                    self._count,
+                    title,
+                    self._origin,
+                    self._custom_controls,
+                    cells_only=True
+                )
+
+                self._config = {
+                    "revision": self._revision,
+                    "cells": cells,
+                    "columns": columns,
+                    "rows": rows
+                }
+
+            if isinstance(layout, list) and revision == self._revision:
+                try:
+                    self._requests.put_nowait((
                         "layout",
                         layout[:self._count],
                         bool(fullscreen),
+                        revision
+                    ))
+
+                except queue.Full:
+                    pass
+
+            feedback = []
+
+            while len(feedback) < 50:
+                try:
+                    feedback.append(
+                        self._feedback.get_nowait()
                     )
+
+                except queue.Empty:
+                    break
+
+            return {
+                "feedback": (
+                    feedback
+                    if revision == self._revision
+                    else []
+                ),
+                "config": (
+                    self._config
+                    if revision != self._revision
+                    else None
                 )
-
-            except queue.Full:
-
-                pass
-
-        feedback = []
-
-        while len(feedback) < 50:
-
-            try:
-
-                feedback.append(
-                    self._feedback.get_nowait()
-                )
-
-            except queue.Empty:
-
-                break
-
-        return feedback
+            }
 
 
 def run_youtube_webview(
@@ -1107,6 +1253,7 @@ def run_youtube_webview(
     feedback=None,
     profile=None,
     custom_controls=True,
+    updates=None,
 ):
 
     """Run an isolated WebView for each playback output."""
@@ -1201,7 +1348,7 @@ def run_youtube_webview(
             _BrowserBridge(
                 requests,
                 feedback,
-                len(feeds),
+                slot_count, updates, origin, custom_controls, monitor,
             )
             if requests is not None
             else None
@@ -1475,34 +1622,7 @@ class YouTubeBrowser(ctk.CTkFrame):
             corner_radius=6,
         )
 
-        self.feeds = [
-
-            {
-                "slot_index": slot_index,
-
-                "video_id": youtube_video_id(
-                    feed["url"]
-                ),
-
-                "source_url": feed["url"],
-
-                "name": feed.get(
-                    "name",
-                    "Source",
-                ),
-
-                "credit_url": feed.get(
-                    "credit_url"
-                ),
-            }
-
-            for slot_index, feed in feed_slots
-
-            if youtube_video_id(
-                feed.get("url", "")
-            )
-        ]
-
+        self.feeds = self._feed_map(feed_slots)
         if not self.feeds:
 
             raise ValueError(
@@ -1526,36 +1646,15 @@ class YouTubeBrowser(ctk.CTkFrame):
             maxsize=100
         )
 
-        self._histories = [
-            FrameHistory()
-            for _ in self.feeds
-        ]
+        self._histories = {}
+        self._actions = {}
+        self._slot_count = slot_count
+        self._playback_title = title
+        self._revision = 0
+        self._updates = multiprocessing.Queue()
 
-        self._actions = [
-
-            FeedActions(
-
-                self,
-
-                feed["name"],
-
-                feed["source_url"],
-
-                self._histories[i],
-
-                lambda key, label, delay, i=i:
-                    self._send_feedback(
-                        i,
-                        key,
-                        label,
-                        delay,
-                    ),
-
-                feed["credit_url"],
-            )
-
-            for i, feed in enumerate(self.feeds)
-        ]
+        for index, feed in self.feeds.items():
+            self._add_actions(index, feed)
 
         self._profile = tempfile.TemporaryDirectory(
 
@@ -1601,7 +1700,7 @@ class YouTubeBrowser(ctk.CTkFrame):
 
             args=(
 
-                self.feeds,
+                list(self.feeds.values()),
 
                 slot_count,
 
@@ -1616,6 +1715,8 @@ class YouTubeBrowser(ctk.CTkFrame):
                 self._profile.name,
 
                 custom_controls,
+                self._updates,
+
             ),
 
             daemon=True,
@@ -1639,6 +1740,86 @@ class YouTubeBrowser(ctk.CTkFrame):
             self._poll_browser,
         )
 
+
+
+    @staticmethod
+    def _feed_map(feed_slots):
+        return {
+            index: {
+                "slot_index": index,
+                "video_id": youtube_video_id(feed["url"]),
+                "source_url": feed["url"],
+                "name": feed.get("name", "Source"),
+                "credit_url": feed.get("credit_url")
+            }
+
+            for index, feed in feed_slots
+            if youtube_video_id(feed.get("url", ""))
+        }
+
+    def _add_actions(self, index, feed):
+        history = FrameHistory()
+
+        self._histories[index] = history
+
+        self._actions[index] = FeedActions(
+            self,
+            feed["name"],
+            feed["source_url"],
+            history,
+            lambda key, label, delay: self._send_feedback(
+                index, key, label, delay
+            ),
+            feed["credit_url"]
+        )
+
+    def update_feeds(self, feed_slots, slot_count, title):
+        updated = self._feed_map(feed_slots)
+
+        if (
+            updated == self.feeds
+            and slot_count == self._slot_count
+            and title == self._playback_title
+        ):
+            return
+
+        for i, old in self.feeds.items():
+            new = updated.get(i)
+
+            if new is None or new["video_id"] != old["video_id"]:
+                self._actions.pop(i).close()
+                capture_service.remove(self._histories.pop(i))
+
+            else:
+                self._actions[i].title = new["name"]
+
+                self._actions[i].credit = credit_text(
+                    new["name"],
+                    new["source_url"],
+                    new["credit_url"]
+                )
+
+        for i, feed in updated.items():
+            if i not in self._actions:
+                self._add_actions(i, feed)
+
+        self.feeds = updated
+        self._slot_count = slot_count
+        self._playback_title = title
+
+        self._revision += 1
+        self._layout = {}
+        self._layout_at = 0.0
+
+        for history in self._histories.values():
+            capture_service.suspend(history)
+
+        self._updates.put((
+            self._revision,
+            list(updated.values()),
+            slot_count,
+            title
+        ))
 
     def _send_feedback(
         self,
@@ -1704,7 +1885,7 @@ class YouTubeBrowser(ctk.CTkFrame):
 
                     break
 
-                if message[0] == "layout":
+                if message[0] == "layout" and message[3] == self._revision:
 
                     fullscreen = (
                         bool(message[2])
@@ -1731,7 +1912,7 @@ class YouTubeBrowser(ctk.CTkFrame):
 
                         if (
                             type(index) is not int
-                            or not 0 <= index < len(self.feeds)
+                            or index not in self.feeds
                         ):
 
                             continue
@@ -1764,9 +1945,9 @@ class YouTubeBrowser(ctk.CTkFrame):
 
                 elif message[0] == "command":
 
-                    _, index, action = message
+                    _, index, action, revision = message
 
-                    if 0 <= index < len(self._actions):
+                    if revision == self._revision and index in self._actions:
 
                         handler = {
 
@@ -1800,9 +1981,7 @@ class YouTubeBrowser(ctk.CTkFrame):
                 and time.monotonic() - self._layout_at < 0.8
             )
 
-            for index, history in enumerate(
-                self._histories
-            ):
+            for index, history in self._histories.items():
 
                 if visible and index in self._layout:
 
@@ -2061,12 +2240,8 @@ class YouTubeBrowser(ctk.CTkFrame):
 
                     pass
 
-        for actions, history in zip(
-
-            self._actions,
-
-            self._histories,
-        ):
+        for index, actions in self._actions.items():
+            history = self._histories[index]
 
             actions.close()
 
@@ -2088,6 +2263,8 @@ class YouTubeBrowser(ctk.CTkFrame):
             self._requests,
 
             self._feedback,
+            self._updates,
+
         ):
 
             channel.cancel_join_thread()

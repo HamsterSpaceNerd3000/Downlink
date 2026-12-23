@@ -18,6 +18,7 @@ from updater import UpdateManager
 import customtkinter as ctk
 
 from vlc_player import StreamPane, release_vlc_instance
+from playback_controls import credit_text
 
 from app_support import (
     APP_TITLE,
@@ -208,99 +209,95 @@ class PlayerWindow(ctk.CTkToplevel):
             except tk.TclError:
                 pass
 
-    def _configure_layout(self, *, resize=True):
-        self.grid_frame.update_idletasks()
 
-        active = self._fullscreen_browser
+    def _configure_layout(self, *, resize=False):
+        def show(pane, position):
+            if (
+                getattr(pane, "_slot_position", None) != position
+                or not pane.place_info()
+            ):
+                pane.place(
+                    relx=position[0],
+                    rely=position[1],
+                    relwidth=position[2],
+                    relheight=position[3]
+                )
 
-        if (
-            active is not None
-            and active in self.panes
-            and active.winfo_exists()
-        ):
-            for item in self.panes:
-                if item is not active and item.winfo_exists():
-                    item.place_forget()
+                pane._slot_position = position
+                return True
 
-            active.place(
-                relx=0,
-                rely=0,
-                relwidth=1,
-                relheight=1
-            )
+            return False
 
-            active.lift()
+        def hide(pane):
+            if pane.place_info():
+                pane.place_forget()
+
+            pane._slot_position = None
+
+        full = self._fullscreen_browser
+
+        if full in self.panes and full.winfo_exists():
+            for pane in self.panes:
+                if pane is not full:
+                    hide(pane)
+
+            if show(full, (0, 0, 1, 1)):
+                full.lift()
+
             return
 
         self._fullscreen_browser = None
 
-        pane_count = len(self.panes)
+        columns, rows = self._grid_dimensions(
+            self._layout_size_count
+        )
 
-        if pane_count == 0:
-            return
-
-        total_slots = max(self._layout_size_count, pane_count)
-
-        columns, rows = self._grid_dimensions(total_slots)
-
-        cell_width = 1.0 / columns
-        cell_height = 1.0 / rows
-
-        # Reset existing pane positions
-        for item in self.panes:
-            if item.winfo_exists():
-                item.place_forget()
-
-        # Find the combined YouTube browser
-        youtube_pane = next(
+        browser = next(
             (
-                item for item in self.panes
-                if isinstance(item, YouTubeBrowser)
+                p for p in self.panes
+                if isinstance(p, YouTubeBrowser)
             ),
             None
         )
 
-        # YouTube handles its own internal grid and placeholders
-        if youtube_pane is not None:
-            youtube_pane.place(
-                relx=0,
-                rely=0,
-                relwidth=1.0,
-                relheight=1.0
-            )
+        browser_changed = False
 
-        for item in self.panes:
+        if browser is not None:
+            browser_changed = show(browser, (0, 0, 1, 1))
 
-            if item is youtube_pane:
+            if browser_changed:
+                browser.lift()
+
+        for pane in self.panes:
+            if pane is browser:
                 continue
 
-            # Do not overlay native placeholders on YouTube
             if (
-                youtube_pane is not None
-                and isinstance(item, PlaceholderPane)
+                browser is not None
+                and isinstance(pane, PlaceholderPane)
+                and not getattr(pane, "_slot_status", False)
             ):
+                hide(pane)
                 continue
 
-            box_number = getattr(item, "box_number", None)
+            index = pane.box_number - 1
+            row, column = divmod(index, columns)
 
-            if box_number is None:
-                continue
-
-            index = box_number - 1
-            row = index // columns
-            col = index % columns
-
-            item.place(
-                relx=col * cell_width,
-                rely=row * cell_height,
-                relwidth=cell_width,
-                relheight=cell_height,
+            changed = show(
+                pane,
+                (
+                    column / columns,
+                    row / rows,
+                    1 / columns,
+                    1 / rows
+                )
             )
 
-            item.lift()
+            if changed or browser_changed:
+                pane.lift()
 
         if resize:
-            self.resize_for_count(total_slots)
+            self.resize_for_count(self._layout_size_count)
 
     def _grid_dimensions(self, pane_count):
         if pane_count <= 1:
@@ -319,6 +316,9 @@ class PlayerWindow(ctk.CTkToplevel):
         self.geometry(f"{window_width}x{window_height}")
 
     def _on_close(self):
+        if getattr(self, "_slot_poll_id", None) is not None:
+            self.after_cancel(self._slot_poll_id)
+            self._slot_poll_id = None
         self._open_generation += 1
         self.hide_feed_identifier()
         self._fullscreen_browser = None
@@ -586,12 +586,13 @@ class PlaceholderPane(ctk.CTkFrame):
         container = ctk.CTkFrame(self, fg_color="#121212", corner_radius=4)
         container.pack(fill="both", expand=True, padx=2, pady=2)
 
-        ctk.CTkLabel(
+        self.label = ctk.CTkLabel(
             container,
             text=f"{window_title}: {box_number}",
             text_color="#555555",
             font=ctk.CTkFont(size=20, weight="bold")
-        ).pack(expand=True)
+        )
+        self.label.pack(expand=True)
 
     def stop(self):
         self.destroy()
@@ -806,9 +807,6 @@ class OutputTile(ctk.CTkFrame):
         elif count < len(assigned):
             del assigned[count:]
         else:
-            return
-
-        if count == len(self.playback["feeds"]):
             return
 
         self.app.save_data()
@@ -1514,10 +1512,12 @@ class MainWindow(ctk.CTk):
         self.render_playbacks()
         self.refresh_open_playback(playback)
 
+
     def finish_rename(self, playback, values):
         playback["name"] = values["name"]
         self.save_data()
         self.render_playbacks()
+        self.refresh_open_playback(playback)
 
     def clear_output(self, playback):
         playback["feeds"] = [None] * max(1, len(playback.get("feeds", [])))
@@ -1734,119 +1734,297 @@ class MainWindow(ctk.CTk):
 
         self.destroy()
 
+
     def open_playback(self, playback):
-        playback_id = id(playback)
+        key = id(playback)
+        window = self.windows.get(key)
 
-        window = self.windows.get(playback_id)
+        if window is not None and window.winfo_exists():
+            self.refresh_open_playback(playback)
+            self.show_playback_window(window)
+            return
 
-        if window is None or not window.winfo_exists():
-            window = PlayerWindow(
-                self,
-                title=playback["name"]
-            )
+        window = PlayerWindow(self, title=playback["name"])
+        self.windows[key] = window
+        window.playback_id = key
+        window.loading_popup = None
+        window._slot_specs = []
+        window._slot_tokens = {}
+        window._slot_results = queue.Queue()
+        window._sync_title = None
 
-            self.windows[playback_id] = window
-            window.playback_id = playback_id
-            window.loading_popup = None
+        self.refresh_open_playback(playback)
+        window.resize_for_count(max(1, len(playback.get("feeds", []))))
+        self.show_playback_window(window)
+        self._poll_slot_results(window)
 
-        else:
-            window.hide_feed_identifier()
-            # Invalidate previous stream loading requests
-            window._open_generation += 1
+    def _remove_slot_pane(self, window, index):
+        for pane in list(window.panes):
+            if getattr(pane, "box_number", None) != index + 1:
+                continue
 
-            # Close any previous loading popup
-            popup = getattr(window, "loading_popup", None)
+            if window._fullscreen_browser is pane:
+                window._fullscreen_browser = None
 
-            if popup is not None and popup.winfo_exists():
-                popup.close()
+            window.panes.remove(pane)
+            pane.stop()
 
-            window._fullscreen_browser = None
-
-            # Stop and remove existing panes
-            for pane in list(window.panes):
-                if not pane.winfo_exists():
-                    continue
-
-                if hasattr(pane, "stop"):
-                    pane.stop()
-                else:
-                    pane.destroy()
-
-            window.panes.clear()
-
-        window.custom_controls = (
-            self.playback_settings["custom_controls"]
+    def _slot_placeholder(self, window, index, message=None):
+        pane = PlaceholderPane(
+            window.grid_frame,
+            window.title(),
+            index + 1
         )
 
-        generation = window._open_generation
-        slots = playback.get("feeds", [])
+        pane._slot_status = message is not None
 
-        slot_feeds = [
-            next(
+        if message:
+            pane.label.configure(text=message, wraplength=230)
+
+        window.panes.append(pane)
+        return pane
+
+    def _resolve_slot(self, results, index, token, url):
+        try:
+            stream_url, thumbnail, headers = resolve_stream(url)
+
+            results.put((
+                index, token, stream_url,
+                thumbnail, headers, None
+            ))
+
+        except Exception as exc:
+            results.put((
+                index, token, None,
+                None, None, str(exc)
+            ))
+
+    def _poll_slot_results(self, window):
+        if not window.winfo_exists() or self.windows.get(window.playback_id) is not window:
+            return
+
+        try:
+            while True:
+                try:
+                    index, token, stream_url, thumbnail, headers, error = window._slot_results.get_nowait()
+                except queue.Empty:
+                    break
+
+                if window._slot_tokens.get(index) is not token:
+                    continue
+
+                if not 0 <= index < len(window._slot_specs):
+                    continue
+
+                spec = window._slot_specs[index]
+
+                if not spec or not spec[1] or is_youtube_url(spec[1]):
+                    continue
+
+                name, source_url, credit_url = spec
+
+                self._remove_slot_pane(window, index)
+
+                if error or not stream_url:
+                    self._slot_placeholder(
+                        window, index,
+                        f"{name}\nUnable to play feed"
+                    )
+
+                    debug_log(f"[{name}] RESOLVE_FEED failed")
+
+                else:
+                    try:
+                        window.add_stream(
+                            stream_url,
+                            name,
+                            headers=headers,
+                            original_url=source_url,
+                            slot_index=index,
+                            credit_url=credit_url
+                        )
+
+                    except Exception as exc:
+                        self._slot_placeholder(
+                            window, index,
+                            f"{name}\nUnable to start player"
+                        )
+
+                        debug_log(
+                            f"STREAM_START_FAILED type={type(exc).__name__}"
+                        )
+
+                    if thumbnail:
+                        feed = next(
+                            (
+                                f for f in self.feeds
+                                if f.get("name") == name
+                                and f.get("url") == source_url
+                            ),
+                            None
+                        )
+
+                        if feed is not None and feed.get("thumbnail") != thumbnail:
+                            feed["thumbnail"] = thumbnail
+                            self.save_data()
+
+                            if self._drag_feed is None:
+                                self.render_feeds()
+                                self.render_playbacks()
+
+                window._configure_layout(resize=False)
+
+        finally:
+            if window.winfo_exists():
+                window._slot_poll_id = window.after(
+                    100,
+                    lambda: self._poll_slot_results(window)
+                )
+
+    def _sync_slots(self, playback, window):
+        desired = []
+
+        for name in playback.get("feeds", []) or [None]:
+            feed = next(
                 (
-                    item for item in self.feeds
-                    if item.get("name") == feed_name
+                    f for f in self.feeds
+                    if name and f.get("name") == name
                 ),
                 None
             )
-            if feed_name else None
-            for feed_name in slots
-        ]
 
-        youtube_feeds = [
-            (index, feed)
-            for index, feed in enumerate(slot_feeds)
-            if feed and is_youtube_url(feed.get("url", ""))
-        ]
+            desired.append(
+                (
+                    feed.get("name", ""),
+                    feed.get("url", ""),
+                    feed.get("credit_url") or ""
+                )
+                if feed and feed.get("url")
+                else None
+            )
 
-        window.set_layout_size_count(len(slots))
-        window.resize_for_count(len(slots))
+        previous = window._slot_specs
+        title = playback.get("name", "Output")
 
-        assigned_feeds = [
-            feed for feed in slot_feeds
-            if feed and feed.get("url")
-        ]
+        if desired == previous and title == window._sync_title:
+            return
 
-        loading_popup = (
-            LoadingPopup(self, len(assigned_feeds), window)
-            if assigned_feeds else None
-        )
+        window._slot_specs = desired
+        window._sync_title = title
+        window.title(title)
+        window.set_layout_size_count(len(desired))
 
-        window.loading_popup = loading_popup
+        for i in range(max(len(previous), len(desired))):
+            old = previous[i] if i < len(previous) else None
+            new = desired[i] if i < len(desired) else None
 
-        if loading_popup is not None:
-            window.withdraw()
-        else:
-            window.deiconify()
-            window.lift()
-
-        for index, feed in enumerate(slot_feeds):
-            if not feed or not feed.get("url"):
-                window.add_placeholder(index + 1)
+            if i >= len(desired):
+                window._slot_tokens.pop(i, None)
+                self._remove_slot_pane(window, i)
                 continue
 
-            if is_youtube_url(feed.get("url", "")):
-                if loading_popup is not None:
-                    loading_popup.mark_done()
-            else:
+            if i < len(previous) and old == new:
+                continue
+
+            # Metadata-only changes preserve native playback.
+            if old and new and old[1] == new[1] and not is_youtube_url(new[1]):
+                for pane in window.panes:
+                    if (
+                        getattr(pane, "box_number", None) == i + 1
+                        and isinstance(pane, StreamPane)
+                    ):
+                        pane.stream_title = new[0]
+                        pane._actions.title = new[0]
+                        pane._actions.credit = credit_text(
+                            new[0], new[1], new[2]
+                        )
+
+                continue
+
+            self._remove_slot_pane(window, i)
+
+            token = object()
+            window._slot_tokens[i] = token
+
+            if new is None:
+                self._slot_placeholder(window, i)
+
+            elif not is_youtube_url(new[1]):
+                self._slot_placeholder(
+                    window, i, f"{new[0]}\nLoading..."
+                )
+
                 threading.Thread(
-                    target=self.resolve_and_add,
+                    target=self._resolve_slot,
                     args=(
-                        feed,
-                        window,
-                        generation,
-                        loading_popup,
-                        index
+                        window._slot_results,
+                        i,
+                        token,
+                        new[1]
                     ),
                     daemon=True
                 ).start()
 
-        if youtube_feeds:
-            window.add_youtube_feeds(
-                youtube_feeds,
-                len(slots),
-                generation=generation
+        yt_slots = [
+            (
+                i,
+                {
+                    "name": s[0],
+                    "url": s[1],
+                    "credit_url": s[2]
+                }
             )
+            for i, s in enumerate(desired)
+            if s and is_youtube_url(s[1])
+        ]
+
+        browser = next(
+            (
+                p for p in window.panes
+                if isinstance(p, YouTubeBrowser)
+            ),
+            None
+        )
+
+        if yt_slots:
+            if browser is None:
+                window.add_youtube_feeds(yt_slots, len(desired))
+
+            elif browser.process.is_alive():
+                browser.update_feeds(
+                    yt_slots,
+                    len(desired),
+                    title
+                )
+
+            else:
+                if window._fullscreen_browser is browser:
+                    window._fullscreen_browser = None
+
+                window.panes.remove(browser)
+                browser.stop()
+
+                window.add_youtube_feeds(
+                    yt_slots, len(desired)
+                )
+
+        elif browser is not None:
+            if window._fullscreen_browser is browser:
+                window._fullscreen_browser = None
+
+            window.panes.remove(browser)
+            browser.stop()
+
+        for pane in window.panes:
+            if (
+                isinstance(pane, PlaceholderPane)
+                and not getattr(pane, "_slot_status", False)
+            ):
+                pane.label.configure(
+                    text=f"{title}: {pane.box_number}"
+                )
+
+        window._configure_layout(resize=False)
 
     def show_playback_window(self, window):
         if window is None or not window.winfo_exists():
@@ -1858,12 +2036,12 @@ class MainWindow(ctk.CTk):
         except tk.TclError:
             pass
 
+
     def refresh_open_playback(self, playback):
-        playback_id = id(playback)
-        window = self.windows.get(playback_id)
+        window = self.windows.get(id(playback))
 
         if window is not None and window.winfo_exists():
-            self.open_playback(playback)
+            self._sync_slots(playback, window)
 
     def set_active_window(self, window):
         if window.winfo_exists():

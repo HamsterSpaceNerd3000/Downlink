@@ -197,7 +197,7 @@ function commitSeek(index, requested) {
 }
 
 
-for (const cell of cells) {
+function bindSeek(cell) {
 
     const index = Number(cell.dataset.feed);
 
@@ -206,7 +206,7 @@ for (const cell of cells) {
     );
 
     if (!slider)
-        continue;
+        return;
 
     const state = {
         slider,
@@ -346,4 +346,5 @@ for (const cell of cells) {
     }
 }
 
+for (const cell of cells) bindSeek(cell);
 """

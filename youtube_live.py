@@ -9,9 +9,7 @@ from urllib.request import Request, urlopen
 
 
 class LiveStatusMonitor:
-
     def __init__(self, feeds):
-
         self._key = os.getenv(
             "DOWNLINK_YOUTUBE_API_KEY", ""
         ).strip()
@@ -24,34 +22,58 @@ class LiveStatusMonitor:
 
         self._status = {}
         self._stop = threading.Event()
+        self._changed = threading.Event()
+        self._lock = threading.Lock()
 
-        if self._key and self._ids:
+        if self._key:
             threading.Thread(
                 target=self._run,
-                daemon=True,
+                daemon=True
             ).start()
 
-    def _run(self):
+    def set_feeds(self, feeds):
+        ids = list(dict.fromkeys(
+            feed["video_id"]
+            for feed in feeds
+            if feed.get("video_id")
+        ))
 
+        with self._lock:
+            if ids == self._ids:
+                return
+
+            self._ids = ids
+
+            self._status = {
+                video_id: state
+                for video_id, state in self._status.items()
+                if video_id in ids
+            }
+
+            self._changed.set()
+
+    def _run(self):
         while not self._stop.is_set():
+
+            with self._lock:
+                self._changed.clear()
+                current_ids = list(self._ids)
 
             result = {}
 
             try:
+                for i in range(0, len(current_ids), 50):
 
-                for i in range(0, len(self._ids), 50):
-
-                    ids = self._ids[i:i + 50]
+                    ids = current_ids[i:i + 50]
 
                     query = urlencode({
                         "part": "snippet,liveStreamingDetails",
                         "id": ",".join(ids),
                         "fields": (
-                            "items(id,"
-                            "snippet/liveBroadcastContent,"
+                            "items(id,snippet/liveBroadcastContent,"
                             "liveStreamingDetails/actualEndTime)"
                         ),
-                        "key": self._key,
+                        "key": self._key
                     })
 
                     req = Request(
@@ -59,7 +81,7 @@ class LiveStatusMonitor:
                         + query,
                         headers={
                             "Accept": "application/json"
-                        },
+                        }
                     )
 
                     with urlopen(req, timeout=10) as response:
@@ -86,15 +108,22 @@ class LiveStatusMonitor:
             except Exception:
                 result = {}
 
-            self._status = result
+            with self._lock:
+                if current_ids == self._ids:
+                    self._status = result
 
-            self._stop.wait(120)
+            if self._stop.is_set():
+                break
+
+            self._changed.wait(120)
 
     def snapshot(self):
-        return self._status.copy()
+        with self._lock:
+            return self._status.copy()
 
     def close(self):
         self._stop.set()
+        self._changed.set()
 
 
 YOUTUBE_LIVE_JS = r"""
